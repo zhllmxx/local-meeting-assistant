@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal, createRoot } from "react-dom";
 import {
+  AutoComplete,
   Button,
   Card,
   Col,
   ConfigProvider,
   Empty,
   Input,
+  Modal,
   Popconfirm,
   Row,
   Segmented,
@@ -26,6 +28,7 @@ import "antd/dist/reset.css";
 
 const { Text, Paragraph } = Typography;
 const { TextArea } = Input;
+const REALTIME_MEETING = "meeting_realtime";
 
 async function request(url, body) {
   const response = await fetch(url, body
@@ -42,12 +45,21 @@ function setDot(id, ready) {
   dot?.classList.toggle("error", !ready);
 }
 
-function TranscriptRow({ item, onInsert, insertTarget, automatic }) {
-  const addTranscript = () => onInsert(item.text, insertTarget);
+function attributedTranscript(item) {
+  return item.speaker_label ? `${item.speaker_label}：${item.text}` : item.text;
+}
+
+function TranscriptRow({ item, onInsert, insertTarget, automatic, onName }) {
+  const addTranscript = () => onInsert(attributedTranscript(item), insertTarget);
   return (
-    <article className="transcript-entry">
+    <article className="transcript-entry" id={`transcript-${item.transcript_index}`} tabIndex={-1}>
       <div className="transcript-meta">
         <time>{item.time}</time>
+        {item.speaker_label && (onName ? (
+          <Button size="small" type="link" className="speaker-name-button" onClick={() => onName(item)}>
+            {item.speaker_label}
+          </Button>
+        ) : <Tag color={item.speaker_id === null && !item.speaker_name ? "default" : "cyan"}>{item.speaker_label}</Tag>)}
       </div>
       <div className="transcript-body">
         {automatic ? <div className="transcript-text-button">{item.text}</div> : <button
@@ -62,6 +74,59 @@ function TranscriptRow({ item, onInsert, insertTarget, automatic }) {
         {item.audio_url && <audio className="transcript-audio" controls preload="none" src={item.audio_url} aria-label={`播放 ${item.time} 的原始录音`} />}
       </div>
     </article>
+  );
+}
+
+function MeetingSetup({ people, busy, onConfirm, onCancel }) {
+  const [rows, setRows] = useState([]);
+  const options = people.map((person) => ({ value: person.name, label: person.speak_id ? `${person.name} · 已登记` : person.name }));
+  const update = (id, values) => setRows((previous) => previous.map((row) => row.id === id ? { ...row, ...values } : row));
+  const filled = rows.filter((row) => row.name.trim() || row.speak_id.trim());
+  return (
+    <Modal open title="开始实时会议" okText="确认并开始录制" cancelText="取消" confirmLoading={busy}
+      onCancel={onCancel} onOk={() => onConfirm(filled.map(({ name, speak_id, provider_label }) => ({ name, speak_id, provider_label })))}
+      okButtonProps={{ disabled: filled.some((row) => !row.name.trim()) }} maskClosable={false}>
+      <p className="meeting-dialog-note">选已有人员或输入姓名。名单可以留空，会议中再标注说话人。</p>
+      <div className="meeting-roster">
+        {rows.map((row, index) => (
+          <div className="meeting-roster-row" key={row.id}>
+            <AutoComplete value={row.name} options={options} placeholder="搜索或输入姓名" aria-label={`参会人 ${index + 1}`}
+              filterOption={(text, option) => option.value.toLowerCase().includes(text.toLowerCase())}
+              onChange={(name) => update(row.id, { name, speak_id: "", provider_label: "" })}
+              onSelect={(name) => {
+                const person = people.find((item) => item.name === name);
+                update(row.id, { name, speak_id: person.speak_id, provider_label: person.provider_label || "" });
+              }} />
+            <Input value={row.speak_id} aria-label={`声纹 ID ${index + 1}`} placeholder="SpeakId（可选）"
+              onChange={(event) => update(row.id, { speak_id: event.target.value })} />
+            <Button type="text" icon={<DeleteOutlined />} aria-label={`移除参会人 ${index + 1}`}
+              onClick={() => setRows((previous) => previous.filter((item) => item.id !== row.id))} />
+            {row.speak_id && <Input className="meeting-provider-label" value={row.provider_label}
+              aria-label={`火山登记名 ${index + 1}`} placeholder="火山登记名（与姓名相同时可留空）"
+              onChange={(event) => update(row.id, { provider_label: event.target.value })} />}
+          </div>
+        ))}
+      </div>
+      <Button onClick={() => setRows((previous) => [...previous, { id: crypto.randomUUID(), name: "", speak_id: "", provider_label: "" }])}>
+        添加参会人
+      </Button>
+    </Modal>
+  );
+}
+
+function NameMeetingSpeaker({ item, participants, onSave, onSkip, busy }) {
+  const [name, setName] = useState(item.speaker_name || "");
+  const save = () => { if (name.trim() && !busy) onSave(name.trim()); };
+  return (
+    <Modal open title={`标注${item.speaker_label || "说话人"}`} okText="保存姓名" cancelText="稍后标注" onOk={save} onCancel={onSkip}
+      confirmLoading={busy} okButtonProps={{ disabled: !name.trim() }} maskClosable={false}>
+      <blockquote className="speaker-review-quote">{item.text}</blockquote>
+      {item.audio_url && <audio className="transcript-audio" controls preload="none" src={item.audio_url} aria-label="回听这段发言" />}
+      <AutoComplete autoFocus className="speaker-review-name" options={participants.map((value) => ({ value }))} value={name}
+        placeholder="选择参会人或输入新姓名" aria-label="说话人姓名" onChange={setName}
+        filterOption={(text, option) => option.value.toLowerCase().includes(text.toLowerCase())} />
+      <p className="meeting-dialog-note">本轮问答继续生成，后续查询会使用保存的姓名。</p>
+    </Modal>
   );
 }
 
@@ -153,14 +218,14 @@ function QueryHistoryItem({ item, onSave, singleSpeaker }) {
         <div className="qa-card-content">
           <div className="qa-block"><Text className="qa-label">{singleSpeaker ? "对方的问题" : "Query"}</Text><Paragraph className="qa-question">{item.question || item.query}</Paragraph></div>
           {item.meeting_answer && <div className="qa-block"><Text className="qa-label">会议 Answer 原话</Text><Paragraph className="qa-meeting-answer">{item.meeting_answer}</Paragraph></div>}
-          <div className="answer-columns"><AnswerResult label="API 答案" result={api} kind="api" /><AnswerResult label="Agent 答案" result={agent} kind="agent" /></div>
+          <div className="answer-columns"><AnswerResult label="API 答案" result={api} kind="api" /><AnswerResult label="Pi 资料查证" result={agent} kind="agent" /></div>
         </div>
       )}
     </Card>
   );
 }
 
-function CaptureMonitor({ onQueryUpdate }) {
+function CaptureMonitor({ onQueryUpdate, realtimeMeeting }) {
   const [live, setLive] = useState({
     connected: false,
     capture: "stopped",
@@ -183,6 +248,7 @@ function CaptureMonitor({ onQueryUpdate }) {
       "snapshot", "meter", "speech_started", "segment_discarded", "asr_queued", "qa_updated",
       "asr_started", "asr_partial", "asr_preview_done", "asr_done", "asr_error",
       "asr_idle", "capture_started", "capture_stopping", "capture_stream_ended", "capture_stopped",
+      "realtime_connected", "realtime_reconnecting",
     ];
     const onEvent = (event) => {
       try {
@@ -266,6 +332,8 @@ function CaptureMonitor({ onQueryUpdate }) {
         : live.segment_state === "queued" || live.segment_state === "preview_queued" ? "音频已进入 ASR 队列"
           : "持续采集中";
   const asrLabels = {
+    connecting: "正在连接火山实时识别",
+    reconnecting: "正在重连火山实时识别",
     idle: "等待音频片段",
     queued: "已进入豆包 ASR 队列",
     processing: "音频已送入豆包，正在识别",
@@ -291,7 +359,7 @@ function CaptureMonitor({ onQueryUpdate }) {
       </div>
       <canvas ref={canvas} className="monitor-wave" aria-label="最近十秒音频电平波形" />
       <div className="monitor-detail">
-        <span className="segment-reading">当前分段 {Number(live.segment_seconds || 0).toFixed(1)} 秒</span>
+        {!realtimeMeeting && <span className="segment-reading">当前分段 {Number(live.segment_seconds || 0).toFixed(1)} 秒</span>}
         <div className="asr-live">
           <div className="asr-live-heading">
             <strong>豆包 ASR</strong>
@@ -314,6 +382,68 @@ function levelFromDbfs(dbfs) {
   return Math.max(0, Math.min(1, (value + 72) / 48));
 }
 
+function PortraitPanel({ portrait = {}, singleSpeaker, hasTranscript, onAnalyze, onClear }) {
+  const [submitting, setSubmitting] = useState(false);
+  const busy = submitting || ["queued", "analyzing"].includes(portrait.status);
+  const result = portrait.result;
+  const evidence = new Map((result?.evidence || []).map((item) => [item.evidenceId, item]));
+  const labels = { queued: "等待更新", analyzing: "分析中", ready: "已更新", error: "更新失败" };
+  const analyze = async () => {
+    setSubmitting(true);
+    try { await onAnalyze(); }
+    finally { setSubmitting(false); }
+  };
+  const locate = (item) => {
+    const row = document.getElementById(`transcript-${item.transcript_index}`);
+    row?.scrollIntoView({ behavior: "smooth", block: "center" });
+    row?.focus({ preventScroll: true });
+  };
+  return <>
+    <div className="panel-heading portrait-heading">
+      <div><h2>画像分析</h2><Tag color={portrait.status === "error" ? "red" : busy ? "blue" : "default"}>{labels[portrait.status] || "等待转写"}</Tag></div>
+      <Space size={2}>
+        <Button size="small" type="text" loading={busy} disabled={!portrait.available || !singleSpeaker || !hasTranscript}
+          onClick={analyze}>{result ? "重新分析" : "分析当前会话"}</Button>
+        {result && <Popconfirm title="清空本次画像？" description="后续分析只使用新收到的转写。" okText="清空" cancelText="取消" onConfirm={onClear}>
+          <Button size="small" type="text" icon={<DeleteOutlined />} aria-label="清空画像" />
+        </Popconfirm>}
+      </Space>
+    </div>
+    <div className="portrait-body" aria-live="polite">
+      <div className="portrait-scope">本次会话观察 · 自动更新 · 推测待验证</div>
+      {!portrait.available ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="尚未连接画像分析服务。" />
+        : !singleSpeaker ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="切换到扬声器单人模式，分析同一位说话人。" />
+        : !result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={busy ? "正在整理对方的发言与原话依据…" : "收到对方转写后，自动分析关注点、沟通方式和应对建议。"} />
+        : <>
+          <Paragraph className="portrait-summary">{result.summary}</Paragraph>
+          {[["focus-", "关注点"], ["style-", "沟通方式"], ["suggestion-", "应对建议"]].map(([prefix, title]) => {
+            const claims = result.claims.filter((claim) => claim.claimId.startsWith(prefix));
+            return <section className="portrait-section" key={prefix}>
+              <h3>{title}</h3>
+              {claims.length ? claims.map((claim) => <div className="portrait-claim" key={claim.claimId}>
+                <p>{claim.statement}</p>
+                {claim.caveats.length > 0 && <div className="portrait-caveat">{claim.caveats.join("；")}</div>}
+                <div className="portrait-citations">{claim.evidenceIds.map((id) => {
+                  const item = evidence.get(id);
+                  return item ? <button type="button" className="portrait-citation" key={id} onClick={() => locate(item)}
+                    title={item.excerpt}>{item.time || "原话"} · {item.excerpt.slice(0, 30)}{item.excerpt.length > 30 ? "…" : ""}</button> : null;
+                })}</div>
+              </div>) : <Text type="secondary">暂未获得足够依据</Text>}
+            </section>;
+          })}
+          <details className="portrait-unknowns"><summary>信息缺口与适用范围</summary>
+            {result.knownUnknowns.map((item) => <p key={item.unknownId}>{item.question} <span>{item.impact}</span></p>)}
+            {result.qualitativeWarnings.map((text, index) => <p key={index}>{text}</p>)}
+          </details>
+          <div className="portrait-footer">更新于 {portrait.updated_at ? new Date(portrait.updated_at).toLocaleTimeString("zh-CN", { hour12: false }) : "—"}
+            {` · 最近 ${portrait.analyzed_count} / ${portrait.total_count} 段`}
+            {portrait.elapsed_ms != null && ` · ${(portrait.elapsed_ms / 1000).toFixed(1)}s`}</div>
+        </>}
+      {portrait.error && <div className="answer-error" role="alert">{portrait.error}</div>}
+    </div>
+  </>;
+}
+
 function MeetingApp() {
   const [state, setState] = useState({
     capture: "stopped", transcript: [], answers: [], queries: [], session_id: null,
@@ -323,10 +453,19 @@ function MeetingApp() {
   const [meetingAnswer, setMeetingAnswer] = useState("");
   const [insertTarget, setInsertTarget] = useState("query");
   const [sending, setSending] = useState(false);
-  const [mode, setMode] = useState("speaker_single");
+  const [mode, setMode] = useState(REALTIME_MEETING);
   const [devices, setDevices] = useState([]);
   const [captureBusy, setCaptureBusy] = useState(false);
+  const [setupOpen, setSetupOpen] = useState(false);
+  const [people, setPeople] = useState([]);
+  const [reviewSession, setReviewSession] = useState(null);
+  const [manualNameTarget, setManualNameTarget] = useState(null);
+  const [skippedUtterances, setSkippedUtterances] = useState(() => new Set());
+  const [naming, setNaming] = useState(false);
+  const modeInitialized = useRef(false);
   const singleSpeaker = mode === "speaker_single";
+  const multiSpeaker = mode === "speaker_multi";
+  const realtimeMeeting = mode === REALTIME_MEETING;
   const captureActive = state.capture === "recording" || state.capture === "stopping";
   const [messageApi, contextHolder] = message.useMessage();
 
@@ -356,7 +495,11 @@ function MeetingApp() {
     setDot("asr-dot", next.services.doubao_asr);
     const recording = next.capture === "recording";
     const stopping = next.capture === "stopping";
-    if (recording || stopping) setMode(next.capture_mode || "general");
+    if (recording || stopping || (!modeInitialized.current && next.capture_mode === REALTIME_MEETING)) {
+      setMode(next.capture_mode || "general");
+    }
+    if ((recording || stopping) && next.capture_mode === REALTIME_MEETING) setReviewSession(next.session_id);
+    modeInitialized.current = true;
     document.getElementById("audio-dot")?.classList.toggle("ready", recording);
     document.getElementById("audio-dot")?.classList.toggle("error", !recording);
     document.getElementById("capture-indicator")?.classList.toggle("live", recording);
@@ -390,23 +533,27 @@ function MeetingApp() {
       system.replaceChildren(...available.map((device) => new Option(device.name, device.id)));
       const preferred = available.find((device) => captureActive && device.id === state.live?.device_id)
         || available.find((device) => device.id === previousId)
-        || available.find((device) => !singleSpeaker && device.name === "MacBook Pro麦克风")
+        || available.find((device) => !singleSpeaker && !multiSpeaker && !realtimeMeeting && device.name === "MacBook Pro麦克风")
         || available.find((device) => device.id === "screen")
         || available.find((device) => device.id === "global");
       if (preferred) system.value = preferred.id;
       system.disabled = captureActive || captureBusy;
     }
-  }, [devices, singleSpeaker, captureActive, captureBusy, state.live?.device_id]);
+  }, [devices, singleSpeaker, multiSpeaker, realtimeMeeting, captureActive, captureBusy, state.live?.device_id]);
 
   useEffect(() => {
     document.getElementById("transcript-insert-controls")?.classList.toggle("hidden", singleSpeaker);
-    document.getElementById("transcript-heading").textContent = singleSpeaker ? "对方的实时转写" : "实时转写素材";
+    document.getElementById("transcript-heading").textContent = singleSpeaker ? "对方的实时转写" : (multiSpeaker || realtimeMeeting) ? "多人实时转写" : "实时转写素材";
     document.getElementById("transcript-helper").textContent = singleSpeaker
       ? "对方停止说话 800ms 后自动提交，每段原声可点击播放。"
-      : "先选 Query 或 Answer，再点击任意转写片段即可加入。";
+      : realtimeMeeting ? "火山定稿后自动提交双路问答。点击姓名或说话人标签可以更正。"
+      : multiSpeaker ? "说话人编号在本场会议内使用。点击转写可连同编号加入 Query 或 Answer。"
+        : "先选 Query 或 Answer，再点击任意转写片段即可加入。";
     document.getElementById("assistant-heading").textContent = singleSpeaker ? "实时回答" : "问答编排";
-    document.getElementById("assistant-subtitle").textContent = singleSpeaker ? "结合简历、面经与历史对话" : "自动问答，也可人工组合后发送";
-  }, [singleSpeaker]);
+    document.getElementById("assistant-subtitle").textContent = singleSpeaker ? "结合简历、面经与历史对话"
+      : realtimeMeeting ? "API 快答与 Pi 资料查证并行" : multiSpeaker ? "从多人转写中选取问题和上下文" : "自动问答，也可人工组合后发送";
+    document.getElementById("start-button").textContent = realtimeMeeting ? "开始会议" : "开始采集";
+  }, [singleSpeaker, multiSpeaker, realtimeMeeting]);
 
   useEffect(() => {
     refreshState().catch(showError);
@@ -415,23 +562,34 @@ function MeetingApp() {
     return () => window.clearInterval(timer);
   }, [refreshState, refreshDevices, showError]);
 
+  const startCapture = useCallback(async (participants = []) => {
+    const button = document.getElementById("start-button");
+    button.disabled = true;
+    setCaptureBusy(true);
+    try {
+      const session = await request("/api/capture/start", { system_device: document.getElementById("system-device")?.value,
+        include_mic: false, mode, participants });
+      setSetupOpen(false);
+      setManualNameTarget(null);
+      setReviewSession(mode === REALTIME_MEETING ? session.session_id : null);
+      setSkippedUtterances(new Set());
+      document.getElementById("error-banner")?.classList.add("hidden");
+      await refreshState();
+    } catch (error) { showError(error); }
+    finally { button.disabled = false; setCaptureBusy(false); }
+  }, [mode, refreshState, showError]);
+
   useEffect(() => {
     const refreshButton = document.getElementById("refresh-devices");
     const refresh = () => refreshDevices().catch(showError);
     const startButton = document.getElementById("start-button");
-    const start = async () => {
-      startButton.disabled = true;
-      setCaptureBusy(true);
-      try {
-        await request("/api/capture/start", {
-          system_device: document.getElementById("system-device")?.value,
-          include_mic: false,
-          mode,
-        });
-        document.getElementById("error-banner")?.classList.add("hidden");
-        await refreshState();
-      } catch (error) { showError(error); }
-      finally { startButton.disabled = false; setCaptureBusy(false); }
+    const start = () => {
+      if (realtimeMeeting) {
+        setSetupOpen(true);
+        request("/api/meeting/people").then((result) => setPeople(result.people)).catch(showError);
+      } else {
+        startCapture();
+      }
     };
     const stopButton = document.getElementById("stop-button");
     const stop = async () => {
@@ -448,7 +606,7 @@ function MeetingApp() {
       startButton?.removeEventListener("click", start);
       stopButton?.removeEventListener("click", stop);
     };
-  }, [refreshState, refreshDevices, showError, mode]);
+  }, [refreshState, refreshDevices, showError, realtimeMeeting, startCapture]);
 
   const insertTranscript = (text, destination) => {
     if (destination === "query") setQuestion((value) => value ? `${value}\n${text}` : text);
@@ -491,8 +649,18 @@ function MeetingApp() {
     } catch (error) { showError(error); }
   };
 
+  const analyzePortrait = async () => {
+    try { await request("/api/portrait/analyze", {}); await refreshState(); }
+    catch (error) { showError(error); }
+  };
+
+  const clearPortrait = async () => {
+    try { await request("/api/portrait/clear", {}); await refreshState(); }
+    catch (error) { showError(error); }
+  };
+
   const copyTranscript = async () => {
-    const text = [...state.transcript].reverse().map((item) => `${item.time} ${item.text}`).join("\n");
+    const text = [...state.transcript].reverse().map((item) => `${item.time} ${attributedTranscript(item)}`).join("\n");
     try {
       await navigator.clipboard.writeText(text);
       messageApi.success("已复制转写");
@@ -505,30 +673,58 @@ function MeetingApp() {
     return () => button?.removeEventListener("click", copyTranscript);
   }, [copyTranscript]);
 
-  const transcript = [...(state.transcript || [])].reverse().map((item) => ({
+  const transcript = (state.transcript || []).map((item, index) => ({ ...item, transcript_index: index })).reverse().map((item) => ({
     ...item,
-    audio_url: item.audio_url || (state.session_id && item.utterance
+    audio_url: item.audio_url || (!Object.hasOwn(item, "speaker_id") && state.session_id && item.utterance
       ? `/api/audio/${encodeURIComponent(state.session_id)}/${item.utterance}`
       : ""),
   }));
   const queries = [...(state.queries || state.answers || [])].reverse();
+  const meetingSession = state.capture_mode === REALTIME_MEETING;
+  const reviewItem = meetingSession && !setupOpen && (manualNameTarget || (reviewSession === state.session_id && state.transcript.find((item) => (
+    item.speaker_id && !item.speaker_name && !skippedUtterances.has(`${state.session_id}:${item.utterance}`)
+  ))));
+  const skipReview = () => {
+    setSkippedUtterances((previous) => new Set([...previous, `${state.session_id}:${reviewItem.utterance}`]));
+    setManualNameTarget(null);
+  };
+  const saveSpeakerName = async (name) => {
+    setNaming(true);
+    try {
+      await request("/api/meeting/speaker", { session_id: state.session_id, speaker_id: reviewItem.speaker_id, name });
+      await refreshState();
+      skipReview();
+    } catch (error) { showError(error); }
+    finally { setNaming(false); }
+  };
 
   return (
     <ConfigProvider theme={{ token: { colorPrimary: "#176b67", borderRadius: 5, fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" } }}>
       {contextHolder}
+      {setupOpen && <MeetingSetup people={people} busy={captureBusy} onConfirm={startCapture}
+        onCancel={() => { if (!captureBusy) setSetupOpen(false); }} />}
+      {reviewItem && <NameMeetingSpeaker key={`${state.session_id}:${reviewItem.utterance}`} item={reviewItem}
+        participants={state.participants || []} busy={naming} onSave={saveSpeakerName} onSkip={skipReview} />}
+      {createPortal(<PortraitPanel portrait={state.portrait} singleSpeaker={state.session_id ? state.capture_mode === "speaker_single" : singleSpeaker}
+        hasTranscript={state.transcript.length > 0} onAnalyze={analyzePortrait} onClear={clearPortrait} />,
+        document.getElementById("portrait-root"))}
       {createPortal(
         <div className="capture-mode-bar">
           <Segmented aria-label="工作台模式" value={mode} onChange={setMode} disabled={captureActive || captureBusy}
-            options={[{ label: "扬声器单人", value: "speaker_single" }, { label: "通用采集", value: "general" }]} />
-          <span className="mode-description">{singleSpeaker ? "对方一人发言 · 800ms 静音自动提问 · 每问一答" : "选择音频输入 · 自动问答 · 支持手动编排"}</span>
+            options={[{ label: "实时会议", value: REALTIME_MEETING }, { label: "扬声器单人", value: "speaker_single" },
+              { label: "本地分人", value: "speaker_multi" }, { label: "通用采集", value: "general" }]} />
+          <span className="mode-description">{singleSpeaker ? "对方一人发言 · 800ms 静音自动提问 · 每问一答"
+            : realtimeMeeting ? (captureActive && state.participants?.length ? `参会人 · ${state.participants.join("、")}` : "会前选人 · 实时转写和双路问答")
+              : multiSpeaker ? "本地标注匿名说话人 · 手动选取问答片段" : "选择音频输入 · 自动问答 · 支持手动编排"}</span>
         </div>, document.getElementById("capture-mode-root"),
       )}
-      {createPortal(<CaptureMonitor onQueryUpdate={onQueryUpdate} />, document.getElementById("telemetry-root"))}
+      {createPortal(<CaptureMonitor onQueryUpdate={onQueryUpdate} realtimeMeeting={realtimeMeeting} />, document.getElementById("telemetry-root"))}
       {createPortal(
         <div className="transcript-react-list">
           {transcript.length
-            ? transcript.map((item, index) => (
-                <TranscriptRow key={`${item.time}-${index}`} item={item} onInsert={insertTranscript} insertTarget={insertTarget} automatic={singleSpeaker} />
+            ? transcript.map((item) => (
+                <TranscriptRow key={item.transcript_index} item={item} onInsert={insertTranscript} insertTarget={insertTarget}
+                  automatic={singleSpeaker} onName={meetingSession && item.speaker_id ? setManualNameTarget : undefined} />
               ))
             : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="开始采集后，转写片段会显示在这里。" />}
         </div>,
@@ -545,8 +741,13 @@ function MeetingApp() {
       )}
       <section className={`composer${singleSpeaker ? " composer-automatic" : ""}`}>
         <div className="compose-heading">
-          <div><Text strong>{singleSpeaker ? "已开启自动问答" : "自动问答"}</Text><Text type="secondary">{singleSpeaker ? "豆包 2.1 Pro · Thinking 已关闭" : "每段采集语音在 800ms 静音后自动生成"}</Text></div>
-          <Popconfirm title="清空全部问答历史？" description="转写素材会保留；清空后，旧问答不会再进入后续 LLM 请求。" okText="清空" cancelText="取消" onConfirm={clearQueries}>
+          <div>
+            <Text strong>{singleSpeaker ? "已开启自动问答" : multiSpeaker ? "手动提交问答" : "自动问答"}</Text>
+            <Text type="secondary">{singleSpeaker ? "豆包 2.1 Pro · Thinking 已关闭"
+              : realtimeMeeting ? "每次火山定稿后生成 API 和 Pi 两路答案"
+                : multiSpeaker ? "按说话人选取转写" : "每段采集语音在 800ms 静音后自动生成"}</Text>
+          </div>
+          <Popconfirm title="清空全部问答历史？" description="同时重置本次画像；转写素材保留，旧内容不再进入后续回答和画像。" okText="清空" cancelText="取消" onConfirm={clearQueries}>
             <Button danger type="text" icon={<DeleteOutlined />}>清空问答</Button>
           </Popconfirm>
         </div>

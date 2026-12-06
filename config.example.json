@@ -5,6 +5,7 @@
   "MEETING_KNOWLEDGE_SOURCES": [],
   "HUOSHAN_CONFIG": "secrets/huoshan.json",
   "HUOSHAN_MODEL": "doubao-seed-2-1-pro-260915",
+  "SOCIAL_COPILOT_ROOT": "",
   "DOUBAO_ASR_KEY_FILE": "secrets/doubao_asr.key",
   "DOUBAO_ASR_RESOURCE_ID": "volc.seedasr.sauc.duration",
   "PROCESS_TAP_MODE": "global",

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import asyncio
 import collections
 import copy
 import math
@@ -13,25 +14,33 @@ import queue
 import re
 import signal
 import shutil
+import struct
 import sys
 import wave
 import subprocess
 import threading
 import time
 import uuid
+import urllib.parse
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 
 
 from settings import ROOT, path_value, value
 from knowledge_base import KnowledgeBase
 import doubao_asr
+from meeting_archive import MeetingArchive, SESSION_ID, recording_file
+import realtime_asr
+import speaker_profile
 from local_agent import call_agent
+
+if TYPE_CHECKING:
+    from multi_speaker import SpeakerTracker
 
 SESSION_ROOT = path_value("MEETING_CONTEXT_ROOT", "materials")
 
@@ -54,7 +63,8 @@ SYSTEM_TAP_ID = "global"
 SYSTEM_TAP_NAME = "全局系统输出混音（CoreAudio Tap）"
 SCREEN_AUDIO_ID = "screen"
 SCREEN_AUDIO_NAME = "系统音频（ScreenCaptureKit）"
-CAPTURE_MODES = {"general", "speaker_single"}
+REALTIME_MEETING = "meeting_realtime"
+CAPTURE_MODES = {"general", "speaker_single", "speaker_multi", REALTIME_MEETING}
 FEISHU_BUNDLE_ID = "com.electron.lark"
 FEISHU_APP_CANDIDATES = (
     Path("/Applications/Lark.app"),
@@ -75,6 +85,7 @@ except ValueError:
 KNOWLEDGE_BASE = KnowledgeBase(SESSION_ROOT)
 
 LOCK = threading.RLock()
+CAPTURE_CONTROL_LOCK = threading.Lock()
 STATE: dict[str, Any] = {
     "capture": None,
     "capture_error": None,
@@ -595,6 +606,7 @@ def capture_worker(
     process: subprocess.Popen[bytes],
     stop_event: threading.Event,
     utterance_queue: queue.Queue[dict[str, Any] | None],
+    multi_speaker: bool = False,
 ) -> None:
     """Read the PCM pipe continuously and cut utterances after 800ms of silence."""
     stream = process.stdout
@@ -722,7 +734,10 @@ def capture_worker(
 
             if utterance_frames:
                 segment_seconds = len(utterance_frames) * PCM_FRAME_MS / 1000
-                if segment_seconds - last_preview_seconds >= ASR_PREVIEW_INTERVAL_SECONDS and speech_frames >= VAD_MIN_SPEECH_FRAMES:
+                if multi_speaker and segment_seconds >= 20:
+                    finish_utterance("duration_limit")
+                    pre_roll.clear()
+                elif not multi_speaker and segment_seconds - last_preview_seconds >= ASR_PREVIEW_INTERVAL_SECONDS and speech_frames >= VAD_MIN_SPEECH_FRAMES:
                     last_preview_seconds = segment_seconds
                     with LOCK:
                         preview_busy = ASR_BUSY
@@ -776,13 +791,40 @@ def capture_worker(
         debug_log("capture_worker_exit", session_id=folder.name, process_returncode=process.poll())
 
 
-def asr_worker(folder: Path, utterance_queue: queue.Queue[dict[str, Any] | None]) -> None:
+def asr_items(
+    folder: Path,
+    utterance_queue: queue.Queue[dict[str, Any] | None],
+    speaker_tracker: SpeakerTracker | None,
+) -> Iterator[dict[str, Any]]:
+    index = 0
+    while True:
+        item = utterance_queue.get()
+        try:
+            if item is None:
+                return
+            if speaker_tracker is None:
+                yield item
+                continue
+            try:
+                parts = speaker_tracker.split(item["pcm"])
+            except Exception as exc:
+                debug_log("speaker_split_error", session_id=folder.name, error_type=type(exc).__name__)
+                parts = [(None, item["pcm"])]
+            for speaker_id, pcm in parts:
+                index += 1
+                yield {**item, "index": index, "speaker_id": speaker_id, "pcm": pcm}
+        finally:
+            utterance_queue.task_done()
+
+
+def asr_worker(
+    folder: Path,
+    utterance_queue: queue.Queue[dict[str, Any] | None],
+    speaker_tracker: SpeakerTracker | None = None,
+) -> None:
     global ASR_BUSY
     try:
-        while True:
-            item = utterance_queue.get()
-            if item is None:
-                break
+        for item in asr_items(folder, utterance_queue, speaker_tracker):
             kind = str(item.get("kind", "final"))
             index = int(item["index"])
             input_pcm = bytes(item["pcm"])
@@ -886,6 +928,8 @@ def asr_worker(folder: Path, utterance_queue: queue.Queue[dict[str, Any] | None]
                         "text": text,
                         "utterance": index,
                     }
+                    if "speaker_id" in item:
+                        entry["speaker_id"] = item["speaker_id"]
                     if RETAIN_UTTERANCE_AUDIO:
                         entry["audio_url"] = f"/api/audio/{folder.name}/{index}"
                     with LOCK:
@@ -907,7 +951,12 @@ def asr_worker(folder: Path, utterance_queue: queue.Queue[dict[str, Any] | None]
                     transcript_file = folder / "transcript.jsonl"
                     with transcript_file.open("a", encoding="utf-8") as handle:
                         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                    enqueue_query(text, folder.name, source="audio", expected_generation=generation)
+                    if speaker_tracker is None:
+                        enqueue_query(text, folder.name, source="audio", expected_generation=generation)
+                        try:
+                            PORTRAITS.notify(folder.name)
+                        except Exception as exc:
+                            debug_log("portrait_schedule_error", session_id=folder.name, error_type=type(exc).__name__)
             except Exception as exc:
                 debug_log("asr_preview_error" if is_preview else "asr_error", session_id=folder.name, utterance=index, error=str(exc)[:500])
                 with LOCK:
@@ -930,21 +979,253 @@ def asr_worker(folder: Path, utterance_queue: queue.Queue[dict[str, Any] | None]
                     debug_log("utterance_input_audio_retained", session_id=folder.name, utterance=index, file=str(input_path))
                 if is_preview:
                     publish_live_event("asr_idle", asr_queue=utterance_queue.qsize())
-                utterance_queue.task_done()
     finally:
         with LOCK:
             if STATE["capture"] == "stopping":
                 STATE["capture"] = "stopped"
+            elif speaker_tracker is not None and STATE["capture"] == "recording":
+                STATE["capture"] = "stopped"
+                STATE["capture_error"] = "音频输入已中断，请检查采集设备后重新开始。"
         publish_live_event("capture_stopped", capture="stopped", segment_state="idle")
 
 
-def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> dict[str, Any]:
+def read_meeting_people() -> list[dict[str, str]]:
+    path = VAR / "meeting-people.json"
+    if not path.exists():
+        return []
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def remember_meeting_people(participants: list[dict[str, str]]) -> list[dict[str, str]]:
+    if not participants:
+        return []
+    with LOCK:
+        people = read_meeting_people()
+        selected = []
+        for participant in participants:
+            speak_id = participant["speak_id"]
+            name = participant["name"]
+            existing = next((person for person in people if
+                             (speak_id and person["speak_id"] == speak_id) or
+                             (person["name"] == name and (not speak_id or not person["speak_id"]))), None)
+            if existing is None:
+                existing = {"id": uuid.uuid4().hex, **participant}
+                people.append(existing)
+            elif speak_id:
+                existing.update(participant)
+            selected.append(dict(existing))
+        VAR.mkdir(parents=True, exist_ok=True)
+        path = VAR / "meeting-people.json"
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(people, ensure_ascii=False), encoding="utf-8")
+        pending.replace(path)
+        return list({person["id"]: person for person in selected}.values())
+
+
+def parse_meeting_people(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        raise ValueError("参会人应为列表。")
+    participants = []
+    for person in value:
+        if not isinstance(person, dict):
+            raise ValueError("请填写参会人姓名。")
+        fields = {}
+        for field, limit in (("name", 80), ("speak_id", 150), ("provider_label", 80)):
+            entry = person.get(field, "")
+            if not isinstance(entry, str) or len(entry.strip()) > limit or "\n" in entry or "\r" in entry:
+                raise ValueError("参会人姓名或声纹标识的格式无效。")
+            fields[field] = entry.strip()
+        if not fields["name"]:
+            raise ValueError("请填写参会人姓名。")
+        participants.append(fields)
+    return participants
+
+
+def name_meeting_speaker(session_id: str, speaker_id: int, name: str = "", *, speak_id: str = "") -> dict[str, Any]:
+    with LOCK:
+        session = SESSION_DATA.get(session_id)
+        if not session or session.get("capture_mode") != REALTIME_MEETING:
+            raise ValueError("找不到这场实时会议。")
+        entries = [item for item in session["transcript"] if item.get("speaker_id") == speaker_id]
+        if not entries:
+            raise ValueError("找不到这个说话人。")
+        if speak_id:
+            person = next((person for person in read_meeting_people() if person["speak_id"] == speak_id), None)
+            if person is None:
+                raise ValueError("这个 SpeakId 不在本地已登记人员库。")
+        else:
+            person = remember_meeting_people(parse_meeting_people([{"name": name}]))[0]
+        identity = {"speaker_name": person["name"], "speaker_person_id": person["id"],
+                    "speaker_speak_id": person["speak_id"] or None}
+        event = {"event": "speaker_named", "speaker_id": speaker_id, **identity}
+        with (RUNS / session_id / "transcript.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+        for item in entries:
+            item.update(identity)
+        speakers = session.get("realtime_speakers", {})
+        for speaker in speakers.values():
+            if speaker["speaker_id"] == speaker_id:
+                speaker.update(identity)
+        return {"speaker_id": speaker_id, **identity}
+
+
+def save_realtime_turn(
+    folder: Path, recording: Path | None, connection: int, base_ms: int,
+    event: dict[str, Any], bounds: dict[str, int],
+) -> None:
+    result = event.get("extension") or {}
+    segments = [part for part in result.get("segments", []) if (part.get("text") or "").strip()]
+    if not segments and (event.get("transcript") or "").strip():
+        segments = [{"text": event["transcript"], **bounds}]
+    if not segments:
+        return
+
+    with LOCK:
+        session = SESSION_DATA[folder.name]
+        people = session["participants"]
+        speakers = session.setdefault("realtime_speakers", {})
+        entries = []
+        for part_index, part in enumerate(segments):
+            raw_speaker = part.get("speaker")
+            raw_label = "" if raw_speaker is None else str(raw_speaker).strip()
+            candidates = [person for person in people if raw_label and person["speak_id"] and raw_label in {
+                person["speak_id"], person["provider_label"] or person["name"],
+            }]
+            known = candidates[0] if len(candidates) == 1 else None
+            if known:
+                key = ("person", known["id"])
+            elif raw_label:
+                key = (connection, raw_label)
+            else:
+                key = (connection, event["item_id"], part_index)
+            speaker = speakers.setdefault(key, {"speaker_id": len(speakers) + 1,
+                                                "speaker_name": known["name"] if known else "",
+                                                "speaker_person_id": known["id"] if known else None,
+                                                "speaker_speak_id": known["speak_id"] if known else None})
+            begin, end = part.get("start_ms", bounds.get("start_ms")), part.get("end_ms", bounds.get("end_ms"))
+            begin = int(begin) + base_ms if isinstance(begin, (int, float)) else None
+            end = int(end) + base_ms if isinstance(end, (int, float)) else None
+            index = len(session["transcript"]) + len(entries) + 1
+            timestamp = session["meeting_started_at"] + timedelta(milliseconds=begin or 0)
+            entry = {"time": timestamp.strftime("%H:%M:%S"), "text": part["text"].strip(),
+                     "utterance": index, **speaker, "provider_speaker": raw_label, "asr_connection": connection,
+                     "speaker_unconfirmed": not raw_label, "start_ms": begin, "end_ms": end}
+            if recording is not None and begin is not None and end is not None and 0 <= begin < end:
+                with recording.open("rb") as source:
+                    source.seek(begin * realtime_asr.BYTES_PER_MS)
+                    pcm = source.read((end - begin) * realtime_asr.BYTES_PER_MS)
+                if pcm:
+                    with wave.open(str(folder / f"input-{index:05d}.wav"), "wb") as clip:
+                        clip.setparams((1, 2, PCM_RATE, 0, "NONE", "not compressed"))
+                        clip.writeframes(pcm)
+                    entry["audio_url"] = f"/api/audio/{folder.name}/{index}"
+            entries.append(entry)
+        with (folder / "transcript.jsonl").open("a", encoding="utf-8") as handle:
+            handle.writelines(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
+        session["transcript"].extend(entries)
+        question = "\n".join(f"{transcript_speaker_label(entry)}：{entry['text']}" for entry in entries)
+        # Freeze the names in this query before the UI can show the naming prompt.
+        enqueue_query(question[:3000], folder.name, source="audio")
+
+
+def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop_event: threading.Event,
+                            screen_process: subprocess.Popen[bytes] | None = None) -> None:
+    session = SESSION_DATA[folder.name]
+    voiceprints = list(dict.fromkeys(person["speak_id"] for person in session["participants"] if person["speak_id"]))
+    recording = folder / "source-realtime.pcm" if RETAIN_UTTERANCE_AUDIO else None
+    bounds: dict[Any, dict[str, int]] = {}
+    partials: dict[Any, str] = {}
+    completed = set()
+    error = None
+
+    def on_event(connection: int, base_ms: int, event: dict[str, Any]) -> None:
+        kind = event["type"]
+        if kind == "session.created":
+            publish_live_event("realtime_connected", asr_status="idle", asr_text="", asr_error="")
+            return
+        item_id = event.get("item_id")
+        if not item_id:
+            return
+        item_key = (connection, item_id)
+        if item_key in completed:
+            return
+        if kind == "input_audio_buffer.speech_started":
+            bounds.setdefault(item_key, {})["start_ms"] = event.get("audio_start_ms")
+        elif kind == "input_audio_buffer.speech_stopped":
+            bounds.setdefault(item_key, {})["end_ms"] = event.get("audio_end_ms")
+        elif kind == realtime_asr.TRANSCRIPTION_EVENT + "partial":
+            partials[item_key] = event.get("partial_transcript") or ""
+            publish_live_event("asr_partial", asr_status="streaming", asr_kind="preview", asr_text=partials[item_key])
+        elif kind == realtime_asr.TRANSCRIPTION_EVENT + "completed":
+            save_realtime_turn(folder, recording, connection, base_ms, event, bounds.pop(item_key, {}))
+            completed.add(item_key)
+            partials.pop(item_key, None)
+            text = next(reversed(partials.values()), "") if partials else event.get("transcript", "")
+            publish_live_event("asr_done", asr_status="streaming" if partials else "complete",
+                               asr_kind="preview" if partials else "final", asr_text=text)
+
+    def on_audio(pcm: bytes) -> None:
+        samples = memoryview(pcm).cast("h")
+        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
+        publish_live_event("meter", rms=round(rms, 1), peak=max(abs(sample) for sample in samples),
+                           dbfs=round(20 * math.log10(max(rms, 1) / 32768), 1))
+
+    def on_reconnect() -> None:
+        partials.clear()
+        bounds.clear()
+        completed.clear()
+        publish_live_event("realtime_reconnecting", asr_status="reconnecting", asr_text="")
+
+    try:
+        if process.stdout is None:
+            raise RuntimeError("实时会议无法打开音频输入。")
+        asyncio.run(realtime_asr.stream_audio(process.stdout, key=doubao_asr._read_key(),
+                                             voiceprints=voiceprints, recording=recording, on_event=on_event,
+                                             on_audio=on_audio, on_reconnect=on_reconnect))
+        if not stop_event.is_set():
+            error = "音频输入已中断，已收到的转写和问答已保留。"
+    except Exception as exc:
+        error = str(exc) if isinstance(exc, realtime_asr.RealtimeError) else "实时会议处理失败，请查看采集日志。"
+        debug_log("realtime_capture_error", session_id=folder.name, error_type=type(exc).__name__, detail=error)
+    finally:
+        for child in dict.fromkeys((process, screen_process)):
+            if child is not None and child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+        stop_process_tap()
+        try:
+            path = folder / "session.json"
+            metadata = json.loads(path.read_text(encoding="utf-8"))
+            metadata.update(ended_at=datetime.now().astimezone().isoformat(), capture_error=error)
+            pending = path.with_suffix(".tmp")
+            pending.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+            pending.replace(path)
+        except (OSError, ValueError) as exc:
+            debug_log("realtime_metadata_error", session_id=folder.name, error_type=type(exc).__name__)
+        with LOCK:
+            if STATE["session_id"] == folder.name:
+                STATE["capture"] = "stopped"
+                STATE["capture_error"] = error
+                publish_live_event("capture_stopped", capture="stopped", segment_state="idle",
+                                   asr_status="error" if error else "idle", asr_error=error or "", asr_text="")
+
+
+def start_capture(system_id: str, mic_id: str | None, mode: str = "general",
+                  participants: list[dict[str, str]] | None = None) -> dict[str, Any]:
     global CAPTURE_PROC, SCREEN_AUDIO_PROC, STOP_EVENT, WORKER, ASR_WORKER, ASR_QUEUE
     if mode not in CAPTURE_MODES:
         raise ValueError("未知的采集模式。")
     if mode == "speaker_single" and (system_id not in {SCREEN_AUDIO_ID, SYSTEM_TAP_ID} or mic_id is not None):
         raise ValueError("扬声器单人模式只能采集系统输出，不能使用或混入麦克风。")
     with LOCK:
+        if STATE["capture"] == "stopping":
+            raise ValueError("上一场采集正在收尾，请稍后再开始。")
+        if STATE["capture_mode"] == REALTIME_MEETING and WORKER is not None and WORKER.is_alive():
+            raise ValueError("当前实时会议已开始，请先结束采集。")
         if CAPTURE_PROC is not None and CAPTURE_PROC.poll() is None:
             if mode != STATE["capture_mode"]:
                 raise ValueError("请先停止采集，再切换模式。")
@@ -952,6 +1233,14 @@ def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> 
 
     if not doubao_asr.key_available():
         raise RuntimeError("豆包 ASR 密钥不可用，请检查配置文件。")
+
+    speaker_tracker = None
+    if mode == "speaker_multi":
+        try:
+            from multi_speaker import SpeakerTracker
+        except ImportError as exc:
+            raise RuntimeError("缺少多人分离依赖，请按 README 安装。") from exc
+        speaker_tracker = SpeakerTracker(ROOT / "models")
 
     cleanup_orphan_capture_processes()
     screen_route = system_id == SCREEN_AUDIO_ID
@@ -980,13 +1269,15 @@ def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> 
     if not native_screen_route and not Path(FFMPEG).is_file():
         raise RuntimeError(f"找不到 ffmpeg：{FFMPEG}")
 
-    session_id = datetime.now().strftime("%Y%m%d-%H%M%S")
+    started_at = datetime.now().astimezone()
+    session_id = started_at.strftime("%Y%m%d-%H%M%S-%f" if mode == REALTIME_MEETING else "%Y%m%d-%H%M%S")
     folder = RUNS / session_id
     chunks = folder / "chunks"
     chunks.mkdir(parents=True, exist_ok=True)
-    (folder / "session.json").write_text(json.dumps({
-        "capture_mode": mode, "system_device": system_id, "mic_device": mic_id,
-    }, ensure_ascii=False), encoding="utf-8")
+    metadata = {"capture_mode": mode, "system_device": system_id, "mic_device": mic_id}
+    if mode == REALTIME_MEETING:
+        metadata.update(participants=remember_meeting_people(participants or []), meeting_started_at=started_at.isoformat())
+    (folder / "session.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
     screen_process: subprocess.Popen[bytes] | None = None
     screen_log = None
     process: subprocess.Popen[bytes] | None = None
@@ -1009,7 +1300,7 @@ def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> 
                 screen_process = subprocess.Popen(
                     [str(SCREEN_AUDIO_BINARY)], stdout=subprocess.PIPE, stderr=screen_log,
                 )
-                command.extend(["-f", "f32le", "-ar", "48000", "-ac", "1", "-i", "pipe:0"])
+                command.extend(["-f", "s16le", "-ar", str(PCM_RATE), "-ac", "1", "-i", "pipe:0"])
             else:
                 capture_id = process_tap_id if tap_requested else system_id
                 command.extend(["-thread_queue_size", "512", "-f", "avfoundation", "-i",
@@ -1125,6 +1416,8 @@ def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> 
             "capture_started_at": capture_started_at,
             "capture_mode": mode,
         }
+        if mode == REALTIME_MEETING:
+            session.update(participants=metadata["participants"], meeting_started_at=started_at)
         SESSION_DATA[session_id] = session
         STATE["transcript"] = session["transcript"]
         STATE["answers"] = session["queries"]
@@ -1150,14 +1443,18 @@ def start_capture(system_id: str, mic_id: str | None, mode: str = "general") -> 
         device_id=system_id,
         device_name=selected_name,
         segment_state="listening",
-        asr_status="idle",
+        asr_status="connecting" if mode == REALTIME_MEETING else "idle",
     )
+    if mode == REALTIME_MEETING:
+        WORKER = threading.Thread(target=realtime_capture_worker, args=(folder, process, stop_event, screen_process), daemon=True)
+        WORKER.start()
+        return {"ok": True, "status": "recording", "session_id": session_id, "capture_mode": mode}
     ASR_QUEUE = queue.Queue()
-    ASR_WORKER = threading.Thread(target=asr_worker, args=(folder, ASR_QUEUE), daemon=True)
+    ASR_WORKER = threading.Thread(target=asr_worker, args=(folder, ASR_QUEUE, speaker_tracker), daemon=True)
     ASR_WORKER.start()
     WORKER = threading.Thread(
         target=capture_worker,
-        args=(folder, process, stop_event, ASR_QUEUE),
+        args=(folder, process, stop_event, ASR_QUEUE, speaker_tracker is not None),
         daemon=True,
     )
     WORKER.start()
@@ -1170,7 +1467,16 @@ def stop_capture() -> dict[str, Any]:
         process = CAPTURE_PROC
         screen_process = SCREEN_AUDIO_PROC
         event = STOP_EVENT
+        realtime = STATE["capture_mode"] == REALTIME_MEETING
+        if realtime and STATE["capture"] == "stopping":
+            return {"ok": True, "status": "stopping"}
         if process is None or process.poll() is not None:
+            if realtime and WORKER is not None and WORKER.is_alive():
+                if event:
+                    event.set()
+                STATE["capture"] = "stopping"
+                publish_live_event("capture_stopping", capture="stopping", segment_state="finishing")
+                return {"ok": True, "status": "stopping"}
             if screen_process is not None and screen_process.poll() is None:
                 screen_process.terminate()
             STATE["capture"] = "stopped"
@@ -1181,12 +1487,17 @@ def stop_capture() -> dict[str, Any]:
     if event:
         event.set()
     stopped_at = time.monotonic()
-    process.send_signal(signal.SIGINT)
+    try:
+        process.send_signal(signal.SIGINT)
+    except ProcessLookupError:
+        pass
     debug_log("capture_stop", session_id=STATE.get("session_id"), pid=process.pid)
     try:
         process.wait(timeout=6)
     except subprocess.TimeoutExpired:
         process.terminate()
+    if realtime:
+        return {"ok": True, "status": "stopping"}
     session_id = STATE.get("session_id")
     native_audio = RUNS / str(session_id) / "source-native.wav"
     if native_audio.is_file() and process.poll() is not None:
@@ -1256,6 +1567,11 @@ def build_plan_messages(
                 "当前为扬声器单人模式：采集源只包含对方一人的声音，没有候选人的麦克风声音。"
                 "连续语音在静音800毫秒后形成一个Query；停顿不一定代表新问题。"
                 "请结合历史理解追问、补充或被停顿切开的句子，回答对方当前的意图，不虚构另一方发言。"
+            )
+        elif session.get("capture_mode") in {"speaker_multi", REALTIME_MEETING}:
+            system += (
+                "当前为多人会议。按当前问题和发言内容检索资料，即使只有字母标签或说话人未确认，也正常回答。"
+                "若转写已经标注姓名，可用姓名定位相关发言和资料。字母标签仅用于同场区分发言，请勿从标签推断姓名或职务。"
             )
         generation = int(session.get("history_generation", 0)) if generation is None else generation
         queries = list(session.get("queries", []))
@@ -1371,6 +1687,7 @@ def clear_queries(session_id: str | None = None) -> dict[str, Any]:
         session["answers"].clear()
         session["history_generation"] = int(session.get("history_generation", 0)) + 1
         session["transcript_baseline"] = len(session["transcript"])
+        PORTRAITS.clear(session_id, len(session["transcript"]))
         if STATE.get("session_id") == session_id:
             STATE["queries"] = session["queries"]
             STATE["answers"] = session["queries"]
@@ -1557,7 +1874,7 @@ def enqueue_query(
         }
         session["queries"].append(query)
         transcript_snapshot = "\n".join(
-            f"[{item['time']}] {item['text']}"
+            format_transcript_entry(item)
             for item in session["transcript"][int(session.get("transcript_baseline", 0)):]
         )
         if STATE.get("session_id") == session_id or STATE.get("session_id") is None:
@@ -1574,6 +1891,62 @@ def enqueue_query(
     debug_log("query_queued", session_id=session_id, query_id=query_id, source=source, text_chars=len(question))
     ensure_query_worker()
     return copy.deepcopy(query)
+
+
+def transcript_speaker_label(item: dict[str, Any]) -> str:
+    name = item.get("speaker_name") or ""
+    if "speaker_id" not in item:
+        return name
+    speaker_id = item["speaker_id"]
+    if speaker_id is None or item.get("speaker_unconfirmed"):
+        return name or "说话人未确认"
+    letters = str(speaker_id)
+    if isinstance(speaker_id, int) and speaker_id > 0:
+        letters = ""
+        while speaker_id:
+            speaker_id, remainder = divmod(speaker_id - 1, 26)
+            letters = chr(ord("A") + remainder) + letters
+    label = f"说话人 {letters}"
+    return f"{name}（{label}）" if name else label
+
+
+def format_transcript_entry(item: dict[str, Any]) -> str:
+    speaker = transcript_speaker_label(item)
+    text = f"{speaker}：{item['text']}" if speaker else item["text"]
+    return f"[{item['time']}] {text}"
+
+
+def overlay_snapshot(session_id: str, pinned_id: str, after_utterance: int) -> dict[str, Any]:
+    """Return only the question and answers needed by the native overlay."""
+    def compact(query: dict[str, Any] | None) -> dict[str, Any] | None:
+        if query is None:
+            return None
+        return {"id": query["id"], "question": query["question"], "status": query["status"],
+                **{lane: {field: query[lane].get(field, "") for field in ("answer", "status", "progress")}
+                   for lane in ("api", "agent")}}
+
+    with LOCK:
+        current_id = STATE["session_id"]
+        queries = STATE["queries"]
+        latest = queries[-1] if queries else None
+        visible = next((query for query in reversed(queries) if any(
+            query[lane].get("answer") for lane in ("api", "agent")
+        )), latest)
+        pinned = None
+        if session_id and session_id == current_id and pinned_id:
+            pinned = next((query for query in reversed(queries) if query["id"] == pinned_id), None)
+        pending_speaker = None
+        capture = STATE["capture"] or "stopped"
+        if STATE["capture_mode"] == REALTIME_MEETING and capture in {"recording", "stopping"}:
+            cursor = after_utterance if session_id == current_id else 0
+            item = next((item for item in STATE["transcript"] if item.get("speaker_id") and
+                         not item.get("speaker_name") and item["utterance"] > cursor), None)
+            if item:
+                pending_speaker = {"speaker_id": item["speaker_id"], "utterance": item["utterance"],
+                                   "label": transcript_speaker_label(item), "text": item["text"]}
+        return {"session_id": current_id, "capture": capture, "capture_error": STATE.get("capture_error"),
+                "latest": compact(latest), "visible": compact(visible), "pinned": compact(pinned),
+                "pending_speaker": pending_speaker}
 
 
 def query_worker(lane: str = "api") -> None:
@@ -1648,6 +2021,22 @@ def query_worker(lane: str = "api") -> None:
             jobs.task_done()
 
 
+def portrait_source(session_id: str) -> dict[str, Any]:
+    with LOCK:
+        session = SESSION_DATA.get(session_id, {})
+        return {"mode": session.get("capture_mode", "general"),
+                "transcript": copy.deepcopy(session.get("transcript", []))}
+
+
+def analyze_portrait(packet: dict[str, Any]) -> dict[str, Any]:
+    endpoint, api_key = load_huoshan_config()
+    return speaker_profile.analyze(packet, endpoint, api_key, HUOSHAN_MODEL)
+
+
+PORTRAITS = speaker_profile.PortraitService(lambda: RUNS, portrait_source, analyze_portrait,
+                                           speaker_profile.engine_ready, debug_log)
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "MeetingAssistant/0.1"
     protocol_version = "HTTP/1.1"
@@ -1701,9 +2090,102 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
+    def send_audio(self, path: Path) -> None:
+        file_size = path.stat().st_size
+        header = b""
+        if path.suffix == ".pcm":
+            file_size -= file_size % 2
+            if file_size > 0xFFFFFFFF - 36:
+                self.send_json({"error": "录音超过 WAV 回放上限。"}, 413)
+                return
+            header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", file_size + 36, b"WAVE", b"fmt ", 16,
+                                 1, 1, PCM_RATE, PCM_RATE * 2, 2, 16, b"data", file_size)
+        size = file_size + len(header)
+        start, end = 0, size - 1
+        status = 200
+        range_header = self.headers.get("Range", "")
+        if range_header:
+            match = re.fullmatch(r"bytes=(\d{0,20})-(\d{0,20})", range_header.strip())
+            if match and size:
+                first, last = match.groups()
+                if first:
+                    start = int(first)
+                    end = min(int(last), end) if last else end
+                elif last and int(last) > 0:
+                    start = max(0, size - int(last))
+                else:
+                    start = size
+            if not match or start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with path.open("rb") as audio:
+                prefix = header[start:end + 1]
+                if prefix:
+                    self.wfile.write(prefix)
+                audio.seek(max(0, start - len(header)))
+                remaining = length - len(prefix)
+                while remaining > 0:
+                    chunk = audio.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def send_review(self, operation: Callable[[MeetingArchive], Any]) -> None:
+        try:
+            archive = MeetingArchive(VAR / "meeting-archive.sqlite3", RUNS, read_session, transcript_speaker_label)
+            result = operation(archive)
+        except Exception as exc:
+            debug_log("meeting_archive_error", error_type=type(exc).__name__, detail=str(exc)[:300])
+            self.send_json({"error": "暂时无法读取或保存会话复盘。"}, 500)
+        else:
+            if result is None:
+                self.send_json({"error": "找不到这个会话。"}, 404)
+            else:
+                self.send_json(result)
+
     def do_GET(self) -> None:  # noqa: N802
+        if self.path.split("?", 1)[0] == "/api/overlay":
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            cursor = params.get("after", [""])[0]
+            self.send_json(overlay_snapshot(params.get("session_id", [""])[0], params.get("pin", [""])[0],
+                                            int(cursor) if cursor.isascii() and cursor.isdecimal() and len(cursor) <= 9 else 0))
+            return
         if self.path == "/api/events":
             self.stream_live_events()
+            return
+        if self.path == "/api/review/sessions":
+            self.send_review(lambda archive: {"sessions": archive.list_sessions()})
+            return
+        if self.path.startswith("/api/review/session/"):
+            session_id = self.path.removeprefix("/api/review/session/")
+            self.send_review(lambda archive: archive.detail(session_id))
+            return
+        if self.path.startswith("/api/review/recording/"):
+            session_id = self.path.removeprefix("/api/review/recording/")
+            folder = RUNS / session_id
+            recording = recording_file(folder) if SESSION_ID.fullmatch(session_id) and not folder.is_symlink() else None
+            if recording is None:
+                self.send_json({"error": "这个会话没有完整录音。"}, 404)
+            else:
+                self.send_audio(recording)
             return
         audio_match = re.fullmatch(r"/api/audio/([A-Za-z0-9_-]{1,64})/([1-9][0-9]{0,5})", self.path)
         if audio_match:
@@ -1717,50 +2199,7 @@ class Handler(BaseHTTPRequestHandler):
             if not audio_path.is_file():
                 self.send_json({"error": "not found"}, 404)
                 return
-            size = audio_path.stat().st_size
-            start, end = 0, size - 1
-            status = 200
-            range_header = self.headers.get("Range", "")
-            if range_header:
-                range_match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
-                if not range_match or size == 0:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                first, last = range_match.groups()
-                if not first:
-                    suffix_length = int(last or "0")
-                    if suffix_length <= 0:
-                        start = size
-                    else:
-                        start = max(0, size - suffix_length)
-                    end = size - 1
-                else:
-                    start = int(first)
-                    end = min(int(last), size - 1) if last else size - 1
-                if start >= size or end < start:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
-                status = 206
-            length = end - start + 1
-            with audio_path.open("rb") as audio_file:
-                audio_file.seek(start)
-                audio_bytes = audio_file.read(length)
-            self.send_response(status)
-            self.send_header("Content-Type", "audio/wav")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(len(audio_bytes)))
-            self.send_header("Cache-Control", "private, no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if status == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            self.end_headers()
-            self.wfile.write(audio_bytes)
+            self.send_audio(audio_path)
             return
         if self.path == "/api/health":
             services = local_services()
@@ -1781,21 +2220,35 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self.send_json({"devices": [], "error": str(exc)}, 500)
             return
+        if self.path == "/api/meeting/people":
+            try:
+                with LOCK:
+                    people = read_meeting_people()
+                self.send_json({"people": people})
+            except (OSError, ValueError):
+                self.send_json({"error": "本地人员库不可读取。"}, 500)
+            return
         if self.path == "/api/state":
             with LOCK:
+                session = SESSION_DATA.get(STATE["session_id"], {})
+                participants = [person["name"] for person in session.get("participants", [])]
+                participants.extend(item["speaker_name"] for item in STATE["transcript"] if item.get("speaker_name"))
                 state = {
                     "capture": STATE["capture"] or "stopped",
                     "capture_error": STATE["capture_error"],
-                    "transcript": list(STATE["transcript"]),
+                    "transcript": [dict(item, speaker_label=transcript_speaker_label(item))
+                                   for item in STATE["transcript"]],
                     "answers": copy.deepcopy(STATE["answers"]),
                     "queries": copy.deepcopy(STATE["queries"]),
                     "session_id": STATE["session_id"],
                     "capture_mode": STATE["capture_mode"],
+                    "participants": list(dict.fromkeys(participants)),
                     "llm_model": HUOSHAN_MODEL,
                     "thinking": "disabled",
                 }
             _, state["live"] = live_snapshot()
             state["services"] = local_services()
+            state["portrait"] = PORTRAITS.get(state["session_id"])
             self.send_json(state)
             return
         path = "index.html" if self.path == "/" else self.path.lstrip("/")
@@ -1819,17 +2272,45 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         try:
             data = self.read_json()
+            if self.path.startswith("/api/review/session/"):
+                if self.headers.get_content_type() != "application/json":
+                    self.send_json({"error": "请使用 JSON 保存复盘笔记。"}, 415)
+                    return
+                session_id = self.path.removeprefix("/api/review/session/")
+                title, notes = data.get("title", ""), data.get("notes", "")
+                if not isinstance(title, str) or not isinstance(notes, str) or len(title.strip()) > 120 or len(notes) > 8000:
+                    self.send_json({"error": "标题最多 120 字，复盘笔记最多 8000 字。"}, 400)
+                else:
+                    self.send_review(lambda archive: archive.save_review(session_id, title.strip(), notes))
+                return
             if self.path == "/api/capture/start":
                 devices = list_audio_devices()
+                mode = str(data.get("mode", "general"))
                 system_id = str(data.get("system_device", ""))
                 mic_id = str(data.get("mic_device", "")) if data.get("include_mic") else None
                 allowed = {item["id"] for item in devices}
                 if system_id not in allowed or (mic_id is not None and mic_id not in allowed):
                     raise ValueError("所选音频设备不可用，请刷新设备列表。")
-                self.send_json(start_capture(system_id, mic_id, str(data.get("mode", "general"))))
+                roster = parse_meeting_people(data.get("participants", [])) if mode == REALTIME_MEETING else None
+                with CAPTURE_CONTROL_LOCK:
+                    result = start_capture(system_id, mic_id, mode, roster)
+                self.send_json(result)
+                return
+            if self.path == "/api/meeting/speaker":
+                session_id = data.get("session_id")
+                speaker_id = data.get("speaker_id")
+                name = data.get("name", "")
+                speak_id = data.get("speak_id", "")
+                if not isinstance(session_id, str) or type(speaker_id) is not int or not all(
+                    isinstance(field, str) for field in (name, speak_id)
+                ) or not (name.strip() or speak_id.strip()):
+                    raise ValueError("请提供会议、说话人和姓名或已登记的 SpeakId。")
+                self.send_json(name_meeting_speaker(session_id, speaker_id, name, speak_id=speak_id.strip()))
                 return
             if self.path == "/api/capture/stop":
-                self.send_json(stop_capture())
+                with CAPTURE_CONTROL_LOCK:
+                    result = stop_capture()
+                self.send_json(result)
                 return
             if self.path == "/api/ask":
                 question = str(data.get("question", "")).strip()
@@ -1844,6 +2325,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == "/api/queries/clear":
                 self.send_json(clear_queries())
+                return
+            if self.path == "/api/portrait/analyze":
+                with LOCK:
+                    session_id = STATE.get("session_id")
+                if not session_id:
+                    raise ValueError("请先开始一个单人会话。")
+                self.send_json(PORTRAITS.request(session_id))
+                return
+            if self.path == "/api/portrait/clear":
+                with LOCK:
+                    session_id = STATE.get("session_id")
+                    if session_id:
+                        PORTRAITS.clear(session_id, len(SESSION_DATA[session_id]["transcript"]))
+                self.send_json({"ok": True})
                 return
             if self.path == "/api/queries/update":
                 query_id = str(data.get("id", ""))
@@ -1876,17 +2371,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": str(exc)}, 500)
 
 
-def restore_latest_session() -> None:
-    """Restore the latest local transcript and QA view without replaying requests."""
-    if not RUNS.is_dir():
-        return
-    folders = sorted(
-        folder for folder in RUNS.iterdir()
-        if folder.is_dir() and re.fullmatch(r"\d{8}-\d{6}", folder.name)
-    )
-    if not folders:
-        return
-    folder = folders[-1]
+def read_session(folder: Path) -> dict[str, Any]:
     metadata_path = folder / "session.json"
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
@@ -1902,6 +2387,12 @@ def restore_latest_session() -> None:
             try:
                 entry = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            if entry.get("event") == "speaker_named":
+                identity = {key: entry[key] for key in ("speaker_name", "speaker_person_id", "speaker_speak_id") if key in entry}
+                for item in transcript:
+                    if item.get("speaker_id") == entry["speaker_id"]:
+                        item.update(identity)
                 continue
             if entry.get("event") == "edited":
                 index = entry.get("index")
@@ -1943,9 +2434,29 @@ def restore_latest_session() -> None:
             elif event_type == "lane_update" and event.get("lane") in {"api", "agent"}:
                 query[event["lane"]] = event["result"]
 
-    query_list = list(queries.values())
-    for query in query_list:
+    for query in queries.values():
         restore_query_lanes(query)
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return {"transcript": transcript, "queries": list(queries.values()), "capture_mode": mode,
+            "participants": metadata.get("participants", []), "meeting_started_at": metadata.get("meeting_started_at"),
+            "ended_at": metadata.get("ended_at"), "capture_error": metadata.get("capture_error")}
+
+
+def restore_latest_session() -> None:
+    """Restore the latest local transcript and QA view without replaying requests."""
+    if not RUNS.is_dir():
+        return
+    folders = sorted(
+        folder for folder in RUNS.iterdir()
+        if folder.is_dir() and re.fullmatch(r"\d{8}-\d{6}(?:-\d{6})?", folder.name)
+    )
+    if not folders:
+        return
+    folder = folders[-1]
+    source = read_session(folder)
+    transcript, query_list, mode = source["transcript"], source["queries"], source["capture_mode"]
+    for query in query_list:
         for lane in ("api", "agent"):
             if query[lane]["status"] in {"queued", "answering", "streaming"}:
                 query[lane].update(status="error", error="服务重启前这条回答未完成，请重新提交。")
@@ -1957,6 +2468,7 @@ def restore_latest_session() -> None:
         "history_generation": max((int(item.get("generation", 0)) for item in query_list), default=0),
         "transcript_baseline": len(transcript),
         "capture_mode": mode,
+        "participants": source["participants"],
     }
     with LOCK:
         SESSION_DATA[folder.name] = session

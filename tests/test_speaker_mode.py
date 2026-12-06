@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -145,6 +146,101 @@ class SpeakerModeTests(unittest.TestCase):
         with patch.object(app, "transcribe", return_value="对方的问题"), patch.object(app, "enqueue_query") as enqueue:
             app.asr_worker(folder, items)
         enqueue.assert_called_once_with("对方的问题", folder.name, source="audio", expected_generation=0)
+
+    def test_multi_speaker_subsegments_keep_audio_and_labels_after_restore(self):
+        folder = self.runs / "20261113-190003"
+        folder.mkdir()
+        (folder / "session.json").write_text(json.dumps({"capture_mode": "speaker_multi"}))
+        app.STATE["session_id"] = folder.name
+        pcm = bytes(3200)
+        items = queue.Queue()
+        for index in (1, 2):
+            items.put({"kind": "final", "index": index, "pcm": pcm, "queued_at": 0, "generation": 0})
+        items.put(None)
+        tracker = Mock()
+        tracker.split.side_effect = [[(1, pcm[:1600]), (2, pcm[1600:])], [(None, pcm)]]
+        with patch.object(app, "transcribe", side_effect=["第一句", "第二句", "短发言"]), \
+                patch.object(app, "RETAIN_UTTERANCE_AUDIO", True), patch.object(app, "enqueue_query") as enqueue:
+            app.asr_worker(folder, items, tracker)
+        enqueue.assert_not_called()
+        self.assertEqual(items.unfinished_tasks, 0)
+        app.STATE["transcript"][1]["speaker_name"] = "王五"
+        app.enqueue_query("说话人 A：第一句", folder.name)
+        for jobs in (app.QUERY_QUEUE, app.AGENT_QUERY_QUEUE):
+            job = jobs.get_nowait()
+            self.assertIn("说话人 A：第一句", job["query"])
+            self.assertIn("王五（说话人 B）：第二句", job["transcript_snapshot"])
+            self.assertIn("说话人未确认：短发言", job["transcript_snapshot"])
+        app.restore_latest_session()
+        transcript = app.STATE["transcript"]
+        self.assertEqual(app.STATE["capture_mode"], "speaker_multi")
+        self.assertEqual([item["speaker_id"] for item in transcript], [1, 2, None])
+        self.assertEqual([item["utterance"] for item in transcript], [1, 2, 3])
+        self.assertIn("说话人 B：第二句", app.format_transcript_entry(transcript[1]))
+        self.assertIn("说话人未确认：短发言", app.format_transcript_entry(transcript[2]))
+        self.assertTrue(all(item["audio_url"].endswith(f"/{item['utterance']}") for item in transcript))
+
+    def test_realtime_turn_enqueues_before_naming_and_later_turn_uses_name(self):
+        folder = self.runs / "20261206-121000-000001"
+        folder.mkdir()
+        mode = app.REALTIME_MEETING
+        roster = [{"id": "existing", "name": "王五", "speak_id": "registered-id", "provider_label": "person_017"}]
+        (folder / "session.json").write_text(json.dumps({"capture_mode": mode, "participants": roster}))
+        session = {"transcript": [], "queries": [], "answers": [], "capture_mode": mode,
+                   "meeting_started_at": datetime.now().astimezone(), "participants": roster}
+        app.SESSION_DATA[folder.name] = session
+        app.STATE.update(session_id=folder.name, capture_mode=mode, transcript=session["transcript"])
+
+        first = {"item_id": "first", "extension": {"segments": [
+            {"speaker": "0", "text": "第一句", "start_ms": 0, "end_ms": 1200},
+            {"speaker": "person_017", "text": "已登记发言", "start_ms": 1200, "end_ms": 2400},
+        ]}}
+        app.save_realtime_turn(folder, None, 1, 0, first, {})
+        with patch.object(app, "VAR", self.runs / "runtime"):
+            app.remember_meeting_people([{"name": "李明", "speak_id": "li-speak-id", "provider_label": ""}])
+            with self.assertRaises(ValueError):
+                app.name_meeting_speaker(folder.name, 1, speak_id="unknown")
+            app.name_meeting_speaker(folder.name, 1, speak_id="li-speak-id")
+        second = {"item_id": "second", "extension": {"segments": [{"speaker": "0", "text": "继续说"}]}}
+        app.save_realtime_turn(folder, None, 1, 0, second, {})
+        for jobs in (app.QUERY_QUEUE, app.AGENT_QUERY_QUEUE):
+            initial = jobs.get_nowait()
+            followup = jobs.get_nowait()
+            self.assertEqual(initial["query"], "说话人 A：第一句\n王五（说话人 B）：已登记发言")
+            self.assertIn("说话人 A：第一句", initial["transcript_snapshot"])
+            self.assertEqual(followup["query"], "李明（说话人 A）：继续说")
+            self.assertIn("李明（说话人 A）：第一句", followup["transcript_snapshot"])
+        app.restore_latest_session()
+        self.assertEqual([row["speaker_name"] for row in app.STATE["transcript"]], ["李明", "王五", "李明"])
+        self.assertEqual([row["speaker_speak_id"] for row in app.STATE["transcript"]],
+                         ["li-speak-id", "registered-id", "li-speak-id"])
+
+    def test_realtime_payload_uses_individual_voiceprints_only_when_present(self):
+        empty = app.realtime_asr.request_config([])["extension"]["request"]
+        selected = app.realtime_asr.request_config(["speak-a", "speak-b"])["extension"]["request"]
+        self.assertEqual(empty, {"enable_speaker_info": True})
+        self.assertEqual(selected, {"enable_speaker_info": True, "ssd_mode": 2,
+                                    "voiceprints": [{"id": "speak-a"}, {"id": "speak-b"}]})
+
+    def test_overlay_keeps_visible_answer_and_limits_snapshot_to_current_meeting(self):
+        meeting = "20261206-121500"
+        app.STATE.update(session_id=meeting, capture="recording", capture_mode=app.REALTIME_MEETING)
+        app.enqueue_query("第一问")
+        app.enqueue_query("下一问")
+        first, second = app.STATE["queries"]
+        first["api"].update(answer="第一答", status="answered")
+        app.STATE["transcript"] = [
+            {"speaker_id": 1, "utterance": 1, "text": "匿名发言"},
+            {"speaker_id": 2, "utterance": 2, "text": "第二位说话人"},
+        ]
+        state = app.overlay_snapshot(meeting, first["id"], 1)
+        self.assertEqual(state["latest"]["id"], second["id"])
+        self.assertEqual(state["visible"]["api"]["answer"], "第一答")
+        self.assertEqual(state["pinned"]["id"], first["id"])
+        self.assertEqual(state["pending_speaker"]["label"], "说话人 B")
+        stale = app.overlay_snapshot("previous-meeting", first["id"], 100)
+        self.assertIsNone(stale["pinned"])
+        self.assertEqual(stale["pending_speaker"]["label"], "说话人 A")
 
 
 if __name__ == "__main__":

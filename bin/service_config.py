@@ -17,7 +17,6 @@ def service_config(root: Path) -> dict:
         "WorkingDirectory": str(root),
         "EnvironmentVariables": {
             "PATH": os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin")),
-            "PYDANTIC_AI_NO_BANNER": "1",
             "MEETING_CONFIG_FILE": str(root / "config.local.json"),
         },
         "RunAtLoad": True,

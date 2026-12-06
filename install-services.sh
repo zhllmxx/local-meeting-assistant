@@ -16,7 +16,7 @@ fi
 "$APP_PYTHON" -m pip install --disable-pip-version-check -r "$PROJECT_ROOT/requirements.txt"
 
 cd "$PROJECT_ROOT"
-if [[ ! -d node_modules ]]; then
+if [[ ! -d node_modules/@earendil-works/pi-agent-core ]]; then
   npm ci
 fi
 npm run build:web

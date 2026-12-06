@@ -4,6 +4,7 @@ import json
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -163,35 +164,58 @@ class DualAnswerTests(unittest.TestCase):
         with patch.object(local_agent.shutil, "which", return_value=None):
             self.assertIn("docs/flow.md:1:second version", tools.search_files("second"))
 
-    def test_real_pydantic_loop_reads_file_and_disables_thinking(self):
-        import httpx2 as httpx
-        from openai import AsyncOpenAI
+    def test_real_pi_loop_reads_file_and_disables_thinking(self):
         docs = self.root / "docs"
         docs.mkdir()
         (docs / "flow.md").write_text("verified local fact\n")
         requests = []
-        def transport(request):
-            body = json.loads(request.content)
-            requests.append(body)
-            self.assertEqual(body["thinking"], {"type": "disabled"})
-            if len(requests) == 1:
-                delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"docs/flow.md"}'}}]}
-                finish = "tool_calls"
-            else:
-                self.assertIn("verified local fact", json.dumps(body["messages"]))
-                delta, finish = {"content": "根据 docs/flow.md:L1，文件已核实。"}, "stop"
-            event = {"id": "test", "object": "chat.completion.chunk", "created": 1, "model": "test", "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
-            end = {**event, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
-            text = "data: " + json.dumps(event) + "\n\ndata: " + json.dumps(end) + "\n\ndata: [DONE]\n\n"
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=text.encode())
-        def client(**kwargs):
-            return AsyncOpenAI(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+        class ModelHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, self.headers.get("Authorization"), body))
+                if len(requests) == 1:
+                    delta = {"tool_calls": [{"index": 0, "id": "call_1", "type": "function",
+                                            "function": {"name": "read_file", "arguments": '{"path":"docs/flow.md"}'}}]}
+                    finish = "tool_calls"
+                else:
+                    delta, finish = {"content": "根据 docs/flow.md:L1，文件已核实。"}, "stop"
+                event = {"id": "test", "object": "chat.completion.chunk", "created": 1, "model": "test",
+                         "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                end = {**event, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}
+                payload = f"data: {json.dumps(event)}\n\ndata: {json.dumps(end)}\n\ndata: [DONE]\n\n".encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
         tools, partials = [], []
-        with patch("openai.AsyncOpenAI", side_effect=client):
-            answer = local_agent.call_agent([{"role": "system", "content": "测试规则"}, {"role": "user", "content": "读取资料"}],
-                                           root=self.root, endpoint="https://test/v1/chat/completions", api_key="test", model="test",
+        try:
+            messages = [{"role": "system", "content": "测试规则"}, {"role": "user", "content": "上一题"},
+                        {"role": "assistant", "content": "上一题的回答"}, {"role": "user", "content": "说话人 A：读取资料"}]
+            answer = local_agent.call_agent(messages, root=self.root,
+                                           endpoint=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
+                                           api_key="test", model="test",
                                            on_partial=partials.append, on_tool=lambda **step: tools.append(step))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
         self.assertEqual(len(requests), 2)
+        for path, auth, body in requests:
+            self.assertEqual(path, "/v1/chat/completions")
+            self.assertEqual(auth, "Bearer test")
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+            self.assertEqual({tool["function"]["name"] for tool in body["tools"]}, {"list_files", "search_files", "read_file"})
+        self.assertIn("上一题的回答", json.dumps(requests[0][2]["messages"], ensure_ascii=False))
+        self.assertIn("说话人 A：读取资料", json.dumps(requests[0][2]["messages"], ensure_ascii=False))
+        self.assertIn("verified local fact", json.dumps(requests[1][2]["messages"]))
         self.assertTrue(tools and tools[0]["tool"] == "read_file")
         self.assertTrue(partials)
         self.assertIn("docs/flow.md:L1", answer)
