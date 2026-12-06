@@ -90,7 +90,7 @@ async def stream_audio(
     voiceprints: list[str],
     recording: Path | None,
     on_event: Callable[[int, int, dict[str, Any]], None],
-    on_audio: Callable[[bytes], None],
+    on_audio: Callable[[int, bytes], None],
     on_reconnect: Callable[[], None],
     control: VoiceprintControl | None = None,
 ) -> None:
@@ -117,7 +117,7 @@ async def stream_audio(
             if chunk:
                 if output is not None:
                     output.write(chunk)
-                on_audio(chunk)
+                on_audio(captured_bytes, chunk)
                 await audio_queue.put((captured_bytes, chunk))
                 captured_bytes += len(chunk)
         await audio_queue.put(None)

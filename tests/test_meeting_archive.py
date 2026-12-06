@@ -84,3 +84,27 @@ class MeetingArchiveTests(unittest.TestCase):
                 finally:
                     server.shutdown()
                     thread.join()
+
+    def test_voiceprint_candidate_requires_five_seconds_and_downloads_wav(self):
+        candidate = app.voiceprint_candidate_path(self.folder, 1)
+        candidate.write_bytes(b"\x12\x34" * (4 * app.PCM_RATE))
+        with patch.object(app, "RUNS", self.runs):
+            with app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                url = f"http://127.0.0.1:{server.server_port}/api/meeting/voiceprint-candidate/{self.id}/1"
+                try:
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(url, timeout=3)
+                    self.assertEqual(error.exception.code, 409)
+                    with candidate.open("ab") as output:
+                        output.write(b"\x56\x78" * app.PCM_RATE)
+                    with urlopen(url, timeout=3) as response:
+                        self.assertIn("attachment; filename=\"voiceprint-speaker-001.wav\"",
+                                      response.headers["Content-Disposition"])
+                        with wave.open(io.BytesIO(response.read()), "rb") as sample:
+                            self.assertEqual(sample.getframerate(), app.PCM_RATE)
+                            self.assertEqual(sample.getnframes(), 5 * app.PCM_RATE)
+                finally:
+                    server.shutdown()
+                    thread.join()

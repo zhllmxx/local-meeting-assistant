@@ -201,10 +201,9 @@ class SpeakerModeTests(unittest.TestCase):
         with patch.object(app, "VAR", self.runs / "runtime"):
             app.remember_meeting_people([{"name": "王五", "speak_id": "registered-id",
                                           "provider_label": "person_017"}])
-            app.remember_meeting_people([{"name": "李明", "speak_id": "li-speak-id", "provider_label": ""}])
             with self.assertRaises(ValueError):
                 app.name_meeting_speaker(folder.name, 1, speak_id="unknown")
-            app.name_meeting_speaker(folder.name, 1, speak_id="li-speak-id")
+            app.name_meeting_speaker(folder.name, 1, name="李明", speak_id="li-speak-id")
             app.name_meeting_speaker(folder.name, 2, speak_id="registered-id")
         control.update.assert_called_once_with(["registered-id", "li-speak-id"])
         saved_metadata = json.loads((folder / "session.json").read_text())
@@ -230,6 +229,36 @@ class SpeakerModeTests(unittest.TestCase):
         self.assertEqual(empty, {"enable_speaker_info": True})
         self.assertEqual(selected, {"enable_speaker_info": True, "ssd_mode": 2,
                                     "voiceprints": [{"id": "speak-a"}, {"id": "speak-b"}]})
+
+    def test_unregistered_speaker_pcm_accumulates_to_five_seconds_and_caps_at_thirty(self):
+        folder = self.runs / "20261207-121100-000001"
+        folder.mkdir()
+        pcm = b"\x12\x34" * (36 * app.PCM_RATE)
+        recording = folder / "source-realtime.pcm"
+        recording.write_bytes(pcm)
+        session = {"transcript": [], "queries": [], "answers": [], "capture_mode": app.REALTIME_MEETING,
+                   "meeting_started_at": datetime.now().astimezone(), "participants": []}
+        app.SESSION_DATA[folder.name] = session
+        app.STATE.update(session_id=folder.name, capture_mode=app.REALTIME_MEETING,
+                         transcript=session["transcript"])
+
+        def save_turn(item_id, start_ms, end_ms):
+            app.save_realtime_turn(folder, recording, 1, 0, {
+                "item_id": item_id,
+                "extension": {"segments": [{"speaker": "anonymous-1", "text": "未登记发言",
+                                               "start_ms": start_ms, "end_ms": end_ms}]},
+            }, {})
+
+        save_turn("first", 0, 4000)
+        self.assertEqual(app.voiceprint_candidate_status(folder)["1"]["ready"], False)
+        save_turn("second", 5000, 7000)
+        self.assertTrue(app.voiceprint_candidate_status(folder)["1"]["ready"])
+        save_turn("third", 7000, 32000)
+
+        candidate = app.voiceprint_candidate_path(folder, 1)
+        self.assertEqual(candidate.stat().st_size, 30 * app.PCM_RATE * 2)
+        self.assertEqual(session["transcript"][0]["speaker_id"], 1)
+        self.assertEqual({item["speaker_id"] for item in session["transcript"]}, {1})
 
     def test_overlay_keeps_visible_answer_and_limits_snapshot_to_current_meeting(self):
         meeting = "20261206-121500"

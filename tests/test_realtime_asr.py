@@ -108,7 +108,7 @@ class RealtimeAudioTests(unittest.IsolatedAsyncioTestCase):
                 voiceprints=[],
                 recording=None,
                 on_event=on_event,
-                on_audio=lambda _pcm: None,
+                on_audio=lambda _offset, _pcm: None,
                 on_reconnect=lambda: None,
                 control=control,
             )
@@ -177,7 +177,7 @@ class RealtimeAudioTests(unittest.IsolatedAsyncioTestCase):
                         voiceprints=[],
                         recording=None,
                         on_event=lambda *_: None,
-                        on_audio=lambda _pcm: None,
+                        on_audio=lambda _offset, _pcm: None,
                         on_reconnect=lambda: None,
                         control=control,
                     ))

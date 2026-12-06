@@ -127,6 +127,9 @@ h1, h2 { margin: 0; font-size: 15px; line-height: 1.4; font-weight: 650; }
 .meeting-provider-label { grid-column: 1 / -2; }
 .speaker-review-quote { max-height: 160px; overflow: auto; margin: 12px 0; padding: 10px 12px; background: #f4f8f7; border-left: 3px solid #176b67; }
 .speaker-review-name { width: 100%; margin-top: 12px; }
+.speaker-review-speak-id { margin-top: 10px; }
+.voiceprint-candidate { display: grid; gap: 5px; margin-top: 12px; padding: 10px 12px; background: #f3f8f7; border: 1px solid #dceae6; border-radius: 6px; font-size: 12px; }
+.voiceprint-candidate a { color: #176b67; font-weight: 600; }
 #editor-root { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .composer { flex-shrink: 0; padding: 18px 20px 20px; border-bottom: 1px solid #dbe9e5; background: #fbfefd; }
 .composer .compose-heading { margin-bottom: 16px; }

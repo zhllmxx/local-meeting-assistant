@@ -114,18 +114,27 @@ function MeetingSetup({ people, busy, onConfirm, onCancel }) {
   );
 }
 
-function NameMeetingSpeaker({ item, participants, onSave, onSkip, busy }) {
+function NameMeetingSpeaker({ item, participants, voiceprintCandidate, onSave, onSkip, busy }) {
   const [name, setName] = useState(item.speaker_name || "");
-  const save = () => { if (name.trim() && !busy) onSave(name.trim()); };
+  const [speakId, setSpeakId] = useState("");
+  const save = () => { if (name.trim() && !busy) onSave(name.trim(), speakId.trim()); };
   return (
-    <Modal open title={`标注${item.speaker_label || "说话人"}`} okText="保存姓名" cancelText="稍后标注" onOk={save} onCancel={onSkip}
+    <Modal open title={`标注${item.speaker_label || "说话人"}`} okText={speakId.trim() ? "保存并更新识别" : "保存姓名"} cancelText="稍后标注" onOk={save} onCancel={onSkip}
       confirmLoading={busy} okButtonProps={{ disabled: !name.trim() }} maskClosable={false}>
       <blockquote className="speaker-review-quote">{item.text}</blockquote>
       {item.audio_url && <audio className="transcript-audio" controls preload="none" src={item.audio_url} aria-label="回听这段发言" />}
       <AutoComplete autoFocus className="speaker-review-name" options={participants.map((value) => ({ value }))} value={name}
         placeholder="选择参会人或输入新姓名" aria-label="说话人姓名" onChange={setName}
         filterOption={(text, option) => option.value.toLowerCase().includes(text.toLowerCase())} />
-      <p className="meeting-dialog-note">本轮问答继续生成，后续查询会使用保存的姓名。</p>
+      {voiceprintCandidate && <div className="voiceprint-candidate">
+        <Text strong>声纹样本 · 已收集 {voiceprintCandidate.duration_seconds} 秒</Text>
+        {voiceprintCandidate.ready
+          ? <a href={voiceprintCandidate.audio_url} download="voiceprint-sample.wav">下载 5–30 秒 WAV 样本进行注册</a>
+          : <Text type="secondary">至少需要 5 秒清晰语音。会议继续后会自动累计，最多保存 30 秒。</Text>}
+      </div>}
+      <Input className="speaker-review-speak-id" value={speakId} onChange={(event) => setSpeakId(event.target.value)}
+        placeholder="声纹注册后粘贴 SpeakId（可选）" aria-label="新注册的 SpeakId" />
+      <p className="meeting-dialog-note">粘贴新 SpeakId 并保存后，会加入当前会议的声纹候选并重连 ASR。本轮问答仍使用原始说话人标签。</p>
     </Modal>
   );
 }
@@ -688,10 +697,12 @@ function MeetingApp() {
     setSkippedUtterances((previous) => new Set([...previous, `${state.session_id}:${reviewItem.utterance}`]));
     setManualNameTarget(null);
   };
-  const saveSpeakerName = async (name) => {
+  const saveSpeakerName = async (name, speakId = "") => {
     setNaming(true);
     try {
-      await request("/api/meeting/speaker", { session_id: state.session_id, speaker_id: reviewItem.speaker_id, name });
+      await request("/api/meeting/speaker", {
+        session_id: state.session_id, speaker_id: reviewItem.speaker_id, name, speak_id: speakId,
+      });
       await refreshState();
       skipReview();
     } catch (error) { showError(error); }
@@ -704,7 +715,9 @@ function MeetingApp() {
       {setupOpen && <MeetingSetup people={people} busy={captureBusy} onConfirm={startCapture}
         onCancel={() => { if (!captureBusy) setSetupOpen(false); }} />}
       {reviewItem && <NameMeetingSpeaker key={`${state.session_id}:${reviewItem.utterance}`} item={reviewItem}
-        participants={state.participants || []} busy={naming} onSave={saveSpeakerName} onSkip={skipReview} />}
+        participants={state.participants || []}
+        voiceprintCandidate={state.voiceprint_candidates?.[String(reviewItem.speaker_id)]}
+        busy={naming} onSave={saveSpeakerName} onSkip={skipReview} />}
       {createPortal(<PortraitPanel portrait={state.portrait} singleSpeaker={state.session_id ? state.capture_mode === "speaker_single" : singleSpeaker}
         hasTranscript={state.transcript.length > 0} onAnalyze={analyzePortrait} onClear={clearPortrait} />,
         document.getElementById("portrait-root"))}

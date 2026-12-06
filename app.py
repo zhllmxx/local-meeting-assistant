@@ -140,6 +140,10 @@ VAD_END_SILENCE_FRAMES = 40
 VAD_MIN_RMS = 160.0
 VAD_START_CONSECUTIVE_FRAMES = 3
 VAD_MIN_SPEECH_FRAMES = 8
+VOICEPRINT_SAMPLE_MIN_SECONDS = 5
+VOICEPRINT_SAMPLE_MAX_SECONDS = 30
+VOICEPRINT_SAMPLE_MAX_BYTES = VOICEPRINT_SAMPLE_MAX_SECONDS * PCM_RATE * 2
+REALTIME_AUDIO_CACHE_FRAMES = 600
 
 
 def debug_log(event: str, **fields: Any) -> None:
@@ -1052,7 +1056,9 @@ def name_meeting_speaker(session_id: str, speaker_id: int, name: str = "", *, sp
         if speak_id:
             person = next((person for person in read_meeting_people() if person["speak_id"] == speak_id), None)
             if person is None:
-                raise ValueError("这个 SpeakId 不在本地已登记人员库。")
+                if not name.strip():
+                    raise ValueError("请填写姓名，才能把新 SpeakId 加入本地人员库。")
+                person = remember_meeting_people(parse_meeting_people([{"name": name, "speak_id": speak_id}]))[0]
             participants = session["participants"]
             if not any(participant["speak_id"] == speak_id for participant in participants):
                 updated_participants = [*participants, dict(person)]
@@ -1083,6 +1089,59 @@ def name_meeting_speaker(session_id: str, speaker_id: int, name: str = "", *, sp
             if speaker["speaker_id"] == speaker_id:
                 speaker.update(identity)
         return {"speaker_id": speaker_id, **identity}
+
+
+def voiceprint_candidate_path(folder: Path, speaker_id: int) -> Path:
+    return folder / f"voiceprint-candidate-{speaker_id:03d}.pcm"
+
+
+def read_realtime_pcm_range(
+    session: dict[str, Any], recording: Path | None, start_ms: int, end_ms: int,
+) -> bytes:
+    start_byte = start_ms * realtime_asr.BYTES_PER_MS
+    end_byte = end_ms * realtime_asr.BYTES_PER_MS
+    if recording is not None and recording.is_file():
+        with recording.open("rb") as source:
+            source.seek(start_byte)
+            return source.read(max(0, end_byte - start_byte))
+
+    pieces = []
+    for frame_offset, pcm in session.get("realtime_audio_cache", ()):
+        frame_end = frame_offset + len(pcm)
+        left = max(0, start_byte - frame_offset)
+        right = min(len(pcm), end_byte - frame_offset)
+        if left < right and frame_end > start_byte:
+            pieces.append(pcm[left:right])
+    return b"".join(pieces)
+
+
+def append_voiceprint_candidate(folder: Path, speaker_id: int, pcm: bytes) -> int:
+    path = voiceprint_candidate_path(folder, speaker_id)
+    current_size = path.stat().st_size if path.exists() else 0
+    remaining = max(0, VOICEPRINT_SAMPLE_MAX_BYTES - current_size)
+    data = pcm[:remaining - remaining % 2]
+    if data:
+        with path.open("ab") as output:
+            output.write(data)
+    return current_size + len(data)
+
+
+def voiceprint_candidate_status(folder: Path) -> dict[str, dict[str, Any]]:
+    candidates = {}
+    if not folder.is_dir() or folder.is_symlink():
+        return candidates
+    for path in folder.glob("voiceprint-candidate-*.pcm"):
+        match = re.fullmatch(r"voiceprint-candidate-([0-9]{3})\.pcm", path.name)
+        if not match or path.is_symlink():
+            continue
+        duration = path.stat().st_size / (PCM_RATE * 2)
+        speaker_id = str(int(match.group(1)))
+        candidates[speaker_id] = {
+            "duration_seconds": round(duration, 1),
+            "ready": duration >= VOICEPRINT_SAMPLE_MIN_SECONDS,
+            "audio_url": f"/api/meeting/voiceprint-candidate/{folder.name}/{speaker_id}",
+        }
+    return candidates
 
 
 def save_realtime_turn(
@@ -1126,6 +1185,12 @@ def save_realtime_turn(
             entry = {"time": timestamp.strftime("%H:%M:%S"), "text": part["text"].strip(),
                      "utterance": index, **speaker, "provider_speaker": raw_label, "asr_connection": connection,
                      "speaker_unconfirmed": not raw_label, "start_ms": begin, "end_ms": end}
+            collect_candidate = not known and raw_label and not speaker.get("speaker_speak_id")
+            if collect_candidate and begin is not None and end is not None and 0 <= begin < end:
+                candidate_pcm = read_realtime_pcm_range(session, recording, begin, end)
+                if candidate_pcm:
+                    candidate_size = append_voiceprint_candidate(folder, speaker["speaker_id"], candidate_pcm)
+                    entry["voiceprint_candidate_seconds"] = round(candidate_size / (PCM_RATE * 2), 1)
             if recording is not None and begin is not None and end is not None and 0 <= begin < end:
                 with recording.open("rb") as source:
                     source.seek(begin * realtime_asr.BYTES_PER_MS)
@@ -1151,6 +1216,7 @@ def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop
     control = realtime_asr.VoiceprintControl(voiceprints)
     with LOCK:
         session["realtime_control"] = control
+        session["realtime_audio_cache"] = collections.deque(maxlen=REALTIME_AUDIO_CACHE_FRAMES)
     recording = folder / "source-realtime.pcm" if RETAIN_UTTERANCE_AUDIO else None
     bounds: dict[Any, dict[str, int]] = {}
     partials: dict[Any, str] = {}
@@ -1183,7 +1249,9 @@ def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop
             publish_live_event("asr_done", asr_status="streaming" if partials else "complete",
                                asr_kind="preview" if partials else "final", asr_text=text)
 
-    def on_audio(pcm: bytes) -> None:
+    def on_audio(offset_bytes: int, pcm: bytes) -> None:
+        with LOCK:
+            session["realtime_audio_cache"].append((offset_bytes, pcm))
         samples = memoryview(pcm).cast("h")
         rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples))
         publish_live_event("meter", rms=round(rms, 1), peak=max(abs(sample) for sample in samples),
@@ -1226,6 +1294,7 @@ def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop
         except (OSError, ValueError) as exc:
             debug_log("realtime_metadata_error", session_id=folder.name, error_type=type(exc).__name__)
         with LOCK:
+            session.pop("realtime_audio_cache", None)
             if STATE["session_id"] == folder.name:
                 STATE["capture"] = "stopped"
                 STATE["capture_error"] = error
@@ -2109,7 +2178,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
 
-    def send_audio(self, path: Path) -> None:
+    def send_audio(self, path: Path, *, download_name: str = "") -> None:
         file_size = path.stat().st_size
         header = b""
         if path.suffix == ".pcm":
@@ -2148,6 +2217,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(length))
         self.send_header("Cache-Control", "private, no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -2220,6 +2291,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_audio(audio_path)
             return
+        candidate_match = re.fullmatch(
+            r"/api/meeting/voiceprint-candidate/([A-Za-z0-9_-]{1,64})/([1-9][0-9]{0,2})", self.path,
+        )
+        if candidate_match:
+            session_id, speaker_id = candidate_match.groups()
+            folder = RUNS / session_id
+            if not SESSION_ID.fullmatch(session_id) or folder.is_symlink():
+                self.send_json({"error": "not found"}, 404)
+                return
+            candidate = voiceprint_candidate_path(folder, int(speaker_id))
+            if not candidate.is_file() or candidate.stat().st_size < VOICEPRINT_SAMPLE_MIN_SECONDS * PCM_RATE * 2:
+                self.send_json({"error": "这位说话人的注册样本还未达到 5 秒。"}, 409)
+                return
+            self.send_audio(candidate, download_name=f"voiceprint-speaker-{int(speaker_id):03d}.wav")
+            return
         if self.path == "/api/health":
             services = local_services()
             with LOCK:
@@ -2249,9 +2335,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/api/state":
             with LOCK:
-                session = SESSION_DATA.get(STATE["session_id"], {})
+                session_id = STATE["session_id"]
+                session = SESSION_DATA.get(session_id, {})
                 participants = [person["name"] for person in session.get("participants", [])]
                 participants.extend(item["speaker_name"] for item in STATE["transcript"] if item.get("speaker_name"))
+                voiceprint_candidates = voiceprint_candidate_status(RUNS / session_id) if session_id else {}
+                for item in session.get("transcript", []):
+                    speaker_id = item.get("speaker_id")
+                    if speaker_id and not item.get("speaker_speak_id"):
+                        voiceprint_candidates.setdefault(str(speaker_id), {
+                            "duration_seconds": 0.0,
+                            "ready": False,
+                            "audio_url": f"/api/meeting/voiceprint-candidate/{session_id}/{speaker_id}",
+                        })
                 state = {
                     "capture": STATE["capture"] or "stopped",
                     "capture_error": STATE["capture_error"],
@@ -2262,6 +2358,7 @@ class Handler(BaseHTTPRequestHandler):
                     "session_id": STATE["session_id"],
                     "capture_mode": STATE["capture_mode"],
                     "participants": list(dict.fromkeys(participants)),
+                    "voiceprint_candidates": voiceprint_candidates,
                     "llm_model": HUOSHAN_MODEL,
                     "thinking": "disabled",
                 }
