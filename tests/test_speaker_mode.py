@@ -186,8 +186,10 @@ class SpeakerModeTests(unittest.TestCase):
         mode = app.REALTIME_MEETING
         roster = [{"id": "existing", "name": "王五", "speak_id": "registered-id", "provider_label": "person_017"}]
         (folder / "session.json").write_text(json.dumps({"capture_mode": mode, "participants": roster}))
+        control = Mock()
         session = {"transcript": [], "queries": [], "answers": [], "capture_mode": mode,
-                   "meeting_started_at": datetime.now().astimezone(), "participants": roster}
+                   "meeting_started_at": datetime.now().astimezone(), "participants": roster,
+                   "realtime_control": control}
         app.SESSION_DATA[folder.name] = session
         app.STATE.update(session_id=folder.name, capture_mode=mode, transcript=session["transcript"])
 
@@ -197,10 +199,17 @@ class SpeakerModeTests(unittest.TestCase):
         ]}}
         app.save_realtime_turn(folder, None, 1, 0, first, {})
         with patch.object(app, "VAR", self.runs / "runtime"):
+            app.remember_meeting_people([{"name": "王五", "speak_id": "registered-id",
+                                          "provider_label": "person_017"}])
             app.remember_meeting_people([{"name": "李明", "speak_id": "li-speak-id", "provider_label": ""}])
             with self.assertRaises(ValueError):
                 app.name_meeting_speaker(folder.name, 1, speak_id="unknown")
             app.name_meeting_speaker(folder.name, 1, speak_id="li-speak-id")
+            app.name_meeting_speaker(folder.name, 2, speak_id="registered-id")
+        control.update.assert_called_once_with(["registered-id", "li-speak-id"])
+        saved_metadata = json.loads((folder / "session.json").read_text())
+        self.assertEqual([person["speak_id"] for person in saved_metadata["participants"]],
+                         ["registered-id", "li-speak-id"])
         second = {"item_id": "second", "extension": {"segments": [{"speaker": "0", "text": "继续说"}]}}
         app.save_realtime_turn(folder, None, 1, 0, second, {})
         for jobs in (app.QUERY_QUEUE, app.AGENT_QUERY_QUEUE):

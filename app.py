@@ -1053,6 +1053,22 @@ def name_meeting_speaker(session_id: str, speaker_id: int, name: str = "", *, sp
             person = next((person for person in read_meeting_people() if person["speak_id"] == speak_id), None)
             if person is None:
                 raise ValueError("这个 SpeakId 不在本地已登记人员库。")
+            participants = session["participants"]
+            if not any(participant["speak_id"] == speak_id for participant in participants):
+                updated_participants = [*participants, dict(person)]
+                metadata_path = RUNS / session_id / "session.json"
+                if metadata_path.exists():
+                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    metadata["participants"] = updated_participants
+                    pending = metadata_path.with_suffix(".tmp")
+                    pending.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+                    pending.replace(metadata_path)
+                session["participants"] = updated_participants
+                control = session.get("realtime_control")
+                if control is not None:
+                    voiceprints = [participant["speak_id"] for participant in updated_participants
+                                   if participant["speak_id"]]
+                    control.update(voiceprints)
         else:
             person = remember_meeting_people(parse_meeting_people([{"name": name}]))[0]
         identity = {"speaker_name": person["name"], "speaker_person_id": person["id"],
@@ -1132,6 +1148,9 @@ def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop
                             screen_process: subprocess.Popen[bytes] | None = None) -> None:
     session = SESSION_DATA[folder.name]
     voiceprints = list(dict.fromkeys(person["speak_id"] for person in session["participants"] if person["speak_id"]))
+    control = realtime_asr.VoiceprintControl(voiceprints)
+    with LOCK:
+        session["realtime_control"] = control
     recording = folder / "source-realtime.pcm" if RETAIN_UTTERANCE_AUDIO else None
     bounds: dict[Any, dict[str, int]] = {}
     partials: dict[Any, str] = {}
@@ -1181,7 +1200,7 @@ def realtime_capture_worker(folder: Path, process: subprocess.Popen[bytes], stop
             raise RuntimeError("实时会议无法打开音频输入。")
         asyncio.run(realtime_asr.stream_audio(process.stdout, key=doubao_asr._read_key(),
                                              voiceprints=voiceprints, recording=recording, on_event=on_event,
-                                             on_audio=on_audio, on_reconnect=on_reconnect))
+                                             on_audio=on_audio, on_reconnect=on_reconnect, control=control))
         if not stop_event.is_set():
             error = "音频输入已中断，已收到的转写和问答已保留。"
     except Exception as exc:
